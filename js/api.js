@@ -342,7 +342,64 @@ const DB = (function () {
     return { published, embedded };
   }
 
+  // ---------- 产品类型字典 ----------
+  // 所有登录用户可读（表单下拉用）；增删改仅管理员（RLS 强制）
+  function listProductTypes() {
+    return cloud.database
+      .from('product_types')
+      .select('id,name,sort_order,is_builtin')
+      .order('sort_order', { ascending: true })
+      .order('id', { ascending: true })
+      .then((r) => unwrap(r, '查询产品类型'));
+  }
+
+  async function addProductType(name, createdBy) {
+    // 排到现有类型末尾（sort_order 最大值 + 1）
+    const maxRow = await cloud.database
+      .from('product_types')
+      .select('sort_order')
+      .order('sort_order', { ascending: false })
+      .limit(1)
+      .then((r) => unwrap(r, '查询产品类型'));
+    const max = Array.isArray(maxRow) && maxRow.length && typeof maxRow[0].sort_order === 'number' ? maxRow[0].sort_order : 0;
+    return cloud.database
+      .from('product_types')
+      .insert({ name: String(name || '').trim(), sort_order: max + 1, is_builtin: false, created_by: createdBy || null })
+      .select('id,name,sort_order,is_builtin')
+      .then((r) => unwrap(r, '新增产品类型'));
+  }
+
+  function deleteProductType(id) {
+    return cloud.database
+      .from('product_types')
+      .delete()
+      .eq('id', id)
+      .eq('is_builtin', false) // 内置类型不可删（双重保护）
+      .select('id')
+      .then((r) => {
+        const rows = unwrap(r, '删除产品类型');
+        if (Array.isArray(rows) && rows.length === 0) throw new Error('删除未生效：内置类型不可删除');
+        return rows;
+      });
+  }
+
+  // 某产品下的条目数（删除前保护用）
+  function countByProduct(name) {
+    return cloud.database
+      .from('knowledge_items')
+      .select('id', { count: 'exact', head: true })
+      .eq('product', name)
+      .then((r) => {
+        if (r.error) unwrap(r, '统计产品条目数');
+        return typeof r.count === 'number' ? r.count : 0;
+      });
+  }
+
   return {
+    listProductTypes,
+    addProductType,
+    deleteProductType,
+    countByProduct,
     listPublished,
     listVisible,
     queryItems,

@@ -157,9 +157,11 @@
       // 标题完整包含提问时给明显提升；防止通用长文仅因词频高而排到具体案例前。
       const titleBoost = doc.titleNorm && qNormText.length >= 4 && doc.titleNorm.includes(qNormText) ? 0.12 : 0;
       // 明确提到产品/模块时优先对应产品，避免「MySQL 密码问题」被更短的 PG 案例截胡。
+      // 泛称（其他/通用/未分类）不作为产品特征加权，避免「其他服务也报错」之类提问误 boost。
+      const GENERIC_PRODUCTS = new Set(['其他', '通用', '未分类', '']);
       const productNorm = normalize(doc.item.product);
       const moduleNorm = normalize(doc.item.module);
-      const productBoost = productNorm.length >= 2 && qNormText.includes(productNorm) ? 0.14 : 0;
+      const productBoost = productNorm.length >= 2 && !GENERIC_PRODUCTS.has(productNorm) && qNormText.includes(productNorm) ? 0.14 : 0;
       const moduleBoost = moduleNorm.length >= 2 && qNormText.includes(moduleNorm) ? 0.05 : 0;
       const localScore = Math.min(1, 0.50 * cosine + 0.35 * coverage + 0.15 * bm25Norm + titleBoost + productBoost + moduleBoost);
       scored.push({ item: doc.item, localScore });

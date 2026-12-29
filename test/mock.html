@@ -32,14 +32,20 @@
   // ---------- 伪 WorkBuddyCloud：内存表 + PostgREST 风格 Query ----------
   (function () {
     const MKINDS = ['故障案例', '常识知识', '产品漏洞'];
+    let ptNextId = 1;
     const TABLE = {
       knowledge_items: [],
       profiles: [{ owner_id: 'u-admin', name: '管理员', role: 'admin', created_at: new Date().toISOString() }],
+      product_types: [
+        { id: ptNextId++, name: 'AiSort', sort_order: 1, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() },
+        { id: ptNextId++, name: '数审', sort_order: 2, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() },
+        { id: ptNextId++, name: '其他', sort_order: 99, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() }
+      ],
       audit_logs: [], operation_logs: []
     };
     let nextId = 1;
     const base = (now) => ({
-      id: nextId++, owner_id: 'u-admin', title: '', content: '', solution: null, product: '未分类', module: null,
+      id: nextId++, owner_id: 'u-admin', title: '', content: '', solution: null, product: '其他', module: null,
       category: '其他', environment: null, version: null, tags: [], vector_id: null, similarity_ref: null,
       source: '管理员录入', status: '已发布', reporter: null, report_time: null, auditor: null, audit_time: null,
       audit_opinion: null, cite_count: 0, creator: '管理员', kind: '故障案例', error_code: null,
@@ -48,14 +54,14 @@
     function seed(title, content, solution, product, module, error_code, kind) {
       TABLE.knowledge_items.push(Object.assign(base(new Date().toISOString()), { title, content, solution, product, module, error_code, kind: kind || '故障案例', category: '数据库', tags: [product] }));
     }
-    seed('Oracle 监听器无法连接 ORA-12541', '应用报 ORA-12541: TNS:no listener，数据库连不上', '1. 登录数据库主机 lsnrctl status 查看监听 2. lsnrctl start 启动监听', 'Oracle', '监听', 'ORA-12541');
-    seed('MySQL 密码不对，登录被拒绝', 'MySQL 客户端登录时报 Access denied for user，密码错误', '1. 确认密码 2. 必要时 skip-grant-tables 重置', 'MySQL', '认证', '1045');
-    seed('PostgreSQL 密码认证失败', 'psql 连接 PostgreSQL 报 password authentication failed for user', '1. 核对 pg_hba.conf 认证方式 2. ALTER USER 重置密码', 'PostgreSQL', '认证', '28P01');
-    seed('Redis 连接数过多被拒绝', 'Redis 报 max number of clients reached，新连接被拒绝', '1. redis-cli client list 排查 2. 调大 maxclients', 'Redis', '连接', null);
-    seed('磁盘空间不足导致数据库宕机', '数据盘写满，数据库进程崩溃，无法写入', '1. 清理归档日志 2. 扩容数据盘', 'Oracle', '存储', null);
-    seed('Nginx 502 上游超时', 'Nginx 反向代理报 502 Bad Gateway，上游响应超时', '1. 查 upstream 健康 2. 调 proxy_read_timeout', 'Nginx', '代理', null);
-    seed('Linux 常用排查命令', 'top/vmstat/iostat/netstat/ss 常用排障命令汇总', '收藏备查', 'Linux', '基础', null, '常识知识');
-    seed('Log4j 远程代码执行漏洞', 'Log4j 2.x JNDI 注入漏洞，可远程执行代码', '升级至 2.17.1 及以上版本', 'Log4j', '安全', 'CVE-2021-44228', '产品漏洞');
+    seed('Oracle 监听器无法连接 ORA-12541', '应用报 ORA-12541: TNS:no listener，数据库连不上', '1. 登录数据库主机 lsnrctl status 查看监听 2. lsnrctl start 启动监听', 'AiSort', '监听', 'ORA-12541');
+    seed('MySQL 密码不对，登录被拒绝', 'MySQL 客户端登录时报 Access denied for user，密码错误', '1. 确认密码 2. 必要时 skip-grant-tables 重置', 'AiSort', '认证', '1045');
+    seed('PostgreSQL 密码认证失败', 'psql 连接 PostgreSQL 报 password authentication failed for user', '1. 核对 pg_hba.conf 认证方式 2. ALTER USER 重置密码', '其他', '认证', '28P01');
+    seed('Redis 连接数过多被拒绝', 'Redis 报 max number of clients reached，新连接被拒绝', '1. redis-cli client list 排查 2. 调大 maxclients', '其他', '连接', null);
+    seed('磁盘空间不足导致数据库宕机', '数据盘写满，数据库进程崩溃，无法写入', '1. 清理归档日志 2. 扩容数据盘', '其他', '存储', null);
+    seed('Nginx 502 上游超时', 'Nginx 反向代理报 502 Bad Gateway，上游响应超时', '1. 查 upstream 健康 2. 调 proxy_read_timeout', '其他', '代理', null);
+    seed('Linux 常用排查命令', 'top/vmstat/iostat/netstat/ss 常用排障命令汇总', '收藏备查', '其他', '基础', null, '常识知识');
+    seed('Log4j 远程代码执行漏洞', 'Log4j 2.x JNDI 注入漏洞，可远程执行代码', '升级至 2.17.1 及以上版本', '其他', '安全', 'CVE-2021-44228', '产品漏洞');
 
     // 确定性伪向量：中文按字符二元组、英文按整词做 hash 分桶 → 1024 维（共享词元越多余弦越高，近似真实 embedding）
     const DIM = 1024;
@@ -79,23 +85,25 @@
     function cos(a, b) { let d = 0; for (let i = 0; i < DIM; i++) d += a[i] * b[i]; return d; }
 
     class Query {
-      constructor(table) { this.t = table; this._eq = []; this._or = null; this._is = []; this._not = []; this._range = null; this._order = null; this._limit = null; this._op = 'select'; this._payload = null; }
+      constructor(table) { this.t = table; this._eq = []; this._like = []; this._or = null; this._is = []; this._not = []; this._range = null; this._order = null; this._limit = null; this._op = 'select'; this._payload = null; }
       select(cols, opts) { this._cols = cols; this._count = opts && opts.count; this._head = opts && opts.head; return this; }
       insert(p) { this._op = 'insert'; this._payload = p; return this; }
       update(p) { this._op = 'update'; this._payload = p; return this; }
       delete() { this._op = 'delete'; return this; }
       eq(c, v) { this._eq.push([c, v]); return this; }
+      ilike(c, v) { this._like.push([c, String(v).replace(/%/g, '').toLowerCase()]); return this; }
       neq(c, v) { this._eq.push([c, { neq: v }]); return this; }
       is(c, v) { this._is.push([c, v]); return this; }
       not(c, op, v) { if (op === 'is') this._is.push([c, { not: v }]); return this; }
       or(cond) { this._or = cond; return this; }
-      order(c, o) { this._order = [c, o && o.ascending]; return this; }
+      order(c, o) { (this._order = this._order || []).push([c, o && o.ascending]); return this; }
       range(a, b) { this._range = [a, b]; return this; }
       limit(n) { this._limit = n; return this; }
       maybeSingle() { this._single = 'maybe'; return this; }
       single() { this._single = 'yes'; return this; }
       _match(r) {
         for (const [c, v] of this._eq) { if (v && typeof v === 'object' && 'neq' in v) { if (r[c] === v.neq) return false; } else if (r[c] !== v) return false; }
+        for (const [c, v] of this._like) { if (!String(r[c] == null ? '' : r[c]).toLowerCase().includes(v)) return false; }
         for (const [c, v] of this._is) { if (v && typeof v === 'object' && 'not' in v) { if (r[c] === v.not) return false; } else if (v === null ? r[c] != null : r[c] !== v) return false; }
         if (this._or) {
           const conds = this._or.split(',').map((s) => s.trim());
@@ -123,7 +131,7 @@
           return { data: hit.map((r) => this._project(r)), error: null, count: null };
         }
         if (this._op === 'delete') { TABLE[this.t] = rows.filter((r) => !hit.includes(r)); return { data: hit.map((r) => ({ id: r.id })), error: null, count: null }; }
-        if (this._order) hit.sort((a, b) => { const x = a[this._order[0]], y = b[this._order[0]]; const c = (x > y) - (x < y); return this._order[1] ? c : -c; });
+        if (this._order) hit.sort((a, b) => { for (const [c, asc] of this._order) { const x = a[c], y = b[c]; const d = (x > y) - (x < y); if (d) return asc ? d : -d; } return 0; });
         const total = hit.length;
         if (this._range) hit = hit.slice(this._range[0], this._range[1] + 1);
         if (this._limit != null) hit = hit.slice(0, this._limit);

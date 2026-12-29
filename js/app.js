@@ -7,7 +7,8 @@ const state = {
   name: null,
   role: 'user', // admin | user
   publishedCache: null,
-  scoreCache: new Map()
+  scoreCache: new Map(),
+  productTypes: null // 产品类型字典缓存：[{id,name,sort_order,is_builtin}]
 };
 
 const CATEGORIES = ['数据库', '网络', '系统', '应用', '中间件', '其他'];
@@ -75,6 +76,41 @@ async function refreshPublishedCache() {
   return state.publishedCache;
 }
 
+// ---------- 产品类型字典 ----------
+const FALLBACK_PRODUCT_TYPES = ['AiSort', '数审', '其他']; // 字典表不可用时的兜底
+async function loadProductTypes(force) {
+  if (state.productTypes && !force) return state.productTypes;
+  try {
+    const rows = await DB.listProductTypes();
+    state.productTypes = (Array.isArray(rows) && rows.length) ? rows : FALLBACK_PRODUCT_TYPES.map((n, i) => ({ id: -i - 1, name: n, sort_order: i, is_builtin: true }));
+  } catch (e) {
+    state.productTypes = FALLBACK_PRODUCT_TYPES.map((n, i) => ({ id: -i - 1, name: n, sort_order: i, is_builtin: true }));
+  }
+  return state.productTypes;
+}
+function productNames() {
+  const list = (state.productTypes || []).map((t) => t.name);
+  return list.length ? list : FALLBACK_PRODUCT_TYPES.slice();
+}
+// 归一到字典：大小写/空白不敏感匹配，匹配不到 → '其他'
+function normalizeProduct(name) {
+  const s = String(name || '').trim();
+  const names = productNames();
+  const hit = names.find((n) => n === s) || names.find((n) => n.toLowerCase() === s.toLowerCase());
+  return hit || '其他';
+}
+// 生成产品下拉：opts = { allowBlank, blankText, require }
+function productSelect(id, value, opts) {
+  const o = opts || {};
+  const names = productNames();
+  const cur = value != null ? String(value) : '';
+  const optsHtml = names.map((n) => `<option value="${esc(n)}" ${n === cur ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  const blank = o.allowBlank ? `<option value="" ${cur === '' ? 'selected' : ''}>${esc(o.blankText || '全部产品')}</option>` : '';
+  // 当前值不在字典内（历史数据）：临时追加一项以保证回显，保存时会被 normalizeProduct 归一
+  const extra = cur && !names.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}（已停用）</option>` : '';
+  return `<select id="${esc(id)}" ${o.require && !o.allowBlank ? 'required' : ''}>${blank}${optsHtml}${extra}</select>`;
+}
+
 // 条目入库/编辑/审核发布后自动生成向量（需管理员已配置 embedding；后台静默执行，失败不影响主流程）
 function ensureEmbedding(items) {
   const list = (Array.isArray(items) ? items : [items]).filter((it) => it && it.id != null);
@@ -136,7 +172,7 @@ async function enterApp() {
   $('#app-view').classList.remove('hidden');
   $('#user-chip').innerHTML = `<b>${esc(state.name)}</b><br>${state.role === 'admin' ? '管理运维人员' : '使用人员'}`;
   renderNav();
-  await refreshPublishedCache().catch(() => {});
+  await Promise.all([refreshPublishedCache().catch(() => {}), loadProductTypes().catch(() => {})]);
   if (!location.hash || location.hash === '#/') location.hash = '#/ask';
   route();
 }
@@ -172,6 +208,7 @@ const NAV_DEFS = [
   { sep: '管理运维' },
   { hash: '#/review', label: '审核中心', roles: ['admin'], badge: () => state.pendingCount },
   { hash: '#/users', label: '用户管理', roles: ['admin'] },
+  { hash: '#/products', label: '产品类型', roles: ['admin'] },
   { hash: '#/vectors', label: '向量索引', roles: ['admin'] },
   { hash: '#/logs', label: '操作日志', roles: ['admin'] }
 ];
@@ -215,7 +252,7 @@ function route() {
   view.innerHTML = '<div class="loading"><div class="spinner"></div>加载中…</div>';
   const pages = {
     '#/ask': renderAsk, '#/kb': renderKb, '#/report': renderReport, '#/mine': renderMine,
-    '#/review': renderReview, '#/users': renderUsers, '#/vectors': renderVectors, '#/logs': renderLogs
+    '#/review': renderReview, '#/users': renderUsers, '#/products': renderProductTypes, '#/vectors': renderVectors, '#/logs': renderLogs
   };
   const fn = pages[hash] || renderAsk;
   Promise.resolve(fn(view)).catch((e) => {
@@ -418,7 +455,7 @@ function renderAskResult(box, question, hits, meta) {
         </div>
         <div class="kb-meta">${kindTag(it.kind)}${catTag(it.category)}${it.error_code ? `<span class="tag tag-code">${esc(it.error_code)}</span>` : ''}${it.product ? plainTag(it.product) : ''}${it.module ? plainTag(it.module) : ''}</div>
         ${bodyHtml}
-        <div class="match-source">来源：运维知识库/${esc(it.product || '未分类')}/${fmtDate(it.updated_at).slice(0, 7)} · 适用环境：${esc(it.environment || '通用')} · 更新时间：${fmtDate(it.updated_at)} · 被引用 ${it.cite_count || 0} 次</div>
+        <div class="match-source">来源：运维知识库/${esc(it.product || '其他')}/${fmtDate(it.updated_at).slice(0, 7)} · 适用环境：${esc(it.environment || '通用')} · 更新时间：${fmtDate(it.updated_at)} · 被引用 ${it.cite_count || 0} 次</div>
       </div>`;
   }).join('');
 }
@@ -443,7 +480,7 @@ async function renderKb(view) {
       <input type="search" id="kb-kw" placeholder="搜索标题 / 内容 / 报错码" />
       <select id="kb-cat"><option value="">全部分类</option>${CATEGORIES.map((c) => `<option>${c}</option>`).join('')}</select>
       <select id="kb-kind"><option value="">全部类型</option>${KINDS.map((k) => `<option>${k}</option>`).join('')}</select>
-      <input type="text" id="kb-product" placeholder="按产品过滤" style="width:140px" />
+      ${productSelect('kb-product', '', { allowBlank: true, blankText: '全部产品' }).replace('<select ', '<select style="width:140px" ')}
       ${isAdmin ? `<select id="kb-status"><option value="">全部状态</option>${STATUSES.map((s) => `<option>${s}</option>`).join('')}</select>` : ''}
       <button id="btn-kb-search" class="btn btn-primary" type="button">检索</button>
       <button id="btn-kb-reset" class="btn" type="button">重置</button>
@@ -810,7 +847,7 @@ function kbBatchEditModal(selectedMap, onDone) {
     </div>
     <div class="form-row">
       <div><label>故障分类</label><select id="be-cat">${none()}${CATEGORIES.map((c) => `<option>${c}</option>`).join('')}</select></div>
-      <div><label>所属产品</label><input type="text" id="be-product" placeholder="留空则不修改" /></div>
+      <div><label>所属产品</label><select id="be-product"><option value="">不修改</option>${productNames().map((n) => `<option>${esc(n)}</option>`).join('')}</select></div>
     </div>
     <div class="form-row">
       <div><label>所属模块</label><input type="text" id="be-module" placeholder="留空则不修改" /></div>
@@ -822,7 +859,7 @@ function kbBatchEditModal(selectedMap, onDone) {
         <option value="append">追加到原标签</option>
         <option value="replace">覆盖原标签</option>
       </select></div>
-      <div><label>标签（逗号分隔，≤ 6 个）</label><input type="text" id="be-tags" placeholder="如：aisort,安装" /></div>
+      <div><label>标签（逗号分隔，≤ 6 个）</label><input type="text" id="be-tags" placeholder="如：安装,升级" /></div>
     </div>
     <div id="be-err" class="field-error hidden"></div>
     <div class="modal-actions">
@@ -976,7 +1013,7 @@ function downloadTemplate() {
     TPL_HEADERS,
     ['产品A 启动失败 - connection refused', '故障案例', '产品A 服务启动时报错 connection refused，无法连接依赖的数据库端口，服务反复重启。', '① 检查目标端口是否监听；② 查看服务日志确认依赖是否就绪；③ 重启服务。', '', '产品A', '服务启动', '网络', '生产环境 / Linux', 'v2.x', 'connection refused,端口,启动失败'],
     ['MySQL 1045：Access denied for user 登录被拒', '故障案例', '连接 MySQL 报 ERROR 1045 (28000) Access denied for user，密码确认无误仍无法登录。', '① 查看 mysql.user 中账号对应 host 是否包含来源 IP；② 重置密码；③ 确认认证插件 caching_sha2_password 与客户端驱动兼容。', '1045', 'MySQL', '连接与权限', '数据库', '生产环境', 'MySQL 5.7/8.0', '1045,登录失败,权限'],
-    ['什么是 inode', '常识知识', 'inode 是 Linux 文件系统的索引节点，存储文件的元数据（权限、大小、时间戳、数据块位置）。每个文件占用一个 inode，inode 耗尽后即使磁盘有空间也无法创建新文件，可用 df -i 查看。', '', '', 'Linux', '文件系统', '系统', '通用', '', 'inode,linux,文件系统'],
+    ['什么是 inode', '常识知识', 'inode 是 Linux 文件系统的索引节点，存储文件的元数据（权限、大小、时间戳、数据块位置）。每个文件占用一个 inode，inode 耗尽后即使磁盘有空间也无法创建新文件，可用 df -i 查看。', '', '', '其他', '文件系统', '系统', '通用', '', 'inode,linux,文件系统'],
     ['OpenSSL 心跳出血漏洞（CVE-2014-0160）需升级', '产品漏洞', 'OpenSSL 1.0.1 - 1.0.1f 存在 TLS 心跳越界读取漏洞（CVE-2014-0160），可导致服务器内存中的私钥与会话数据泄露。', '① 升级到 OpenSSL 1.0.1g 及以上；② 重启依赖 OpenSSL 的服务（nginx/httpd 等）；③ 更换受影响的证书与密钥。', 'CVE-2014-0160', 'OpenSSL', 'TLS 组件', '系统', '生产环境 / Linux', 'OpenSSL 1.0.1x', 'CVE,漏洞,OpenSSL,升级']
   ];
   const ws = XLSX.utils.aoa_to_sheet(rows);
@@ -989,6 +1026,7 @@ function downloadTemplate() {
     ['1. 带 * 为必填列：标题、知识内容/问题描述。类型为"故障案例"时解决方案必填。'],
     ['2. 类型只允许填：故障案例 / 常识知识 / 产品漏洞（常识知识=基本概念、原理、最佳实践，可不填解决方案；产品漏洞=漏洞情报，需填写修复/缓解方案）。'],
     ['3. 故障分类只允许填：数据库 / 网络 / 系统 / 应用 / 中间件 / 其他，其他值将归为"其他"。'],
+    ['3a. 所属产品只允许填产品类型字典中的值（当前：' + productNames().join(' / ') + '，大小写不敏感），其他值将归入"其他"。如需新增产品类型，请先在「产品类型」页维护。'],
     ['4. 报错码列用于精确命中：一行可填多个码，用逗号分隔（如 ORA-12541,ORA-12170 / 1045 / 28P01）。用户提问含该码时直接命中本条，无需大模型语义匹配。'],
     ['5. 标签用逗号分隔，最多 6 个。'],
     ['6. 请勿在内容中放置真实 IP、账号、密码、密钥；系统导入时会自动脱敏（IP 保留首段，凭据值替换为 ***）。'],
@@ -1051,6 +1089,7 @@ function importModal(onDone) {
       const seenTitles = new Set(await DB.listTitles(3000));
       const valid = [];
       const errors = [];
+      const warnings = []; // 不阻断导入的提示（如产品名归一）
       for (let i = 0; i < dataRows.length; i++) {
         const r = dataRows[i];
         const rowNo = i + 2;
@@ -1067,9 +1106,14 @@ function importModal(onDone) {
         if (kind !== '常识知识' && !solution) { errors.push(`第 ${rowNo} 行：${kind}必须填写解决方案`); continue; }
         if (seenTitles.has(title)) { errors.push(`第 ${rowNo} 行：标题「${title.slice(0, 30)}…」与库内/前面行重复，已跳过`); continue; }
         seenTitles.add(title);
+        const rawProduct = get('product');
+        const product = normalizeProduct(rawProduct);
+        if (rawProduct && !productNames().some((n) => n.toLowerCase() === rawProduct.trim().toLowerCase())) {
+          warnings.push(`第 ${rowNo} 行：产品「${rawProduct.slice(0, 20)}」不在产品类型中，已归入「其他」`);
+        }
         valid.push({
           title, content, solution: solution || null,
-          product: maskSensitive(get('product')) || '未分类',
+          product,
           module: maskSensitive(get('module')) || null,
           category, tags,
           error_code: get('code') || null,
@@ -1093,6 +1137,7 @@ function importModal(onDone) {
         ${previewRows ? `<table class="tbl"><thead><tr><th>标题</th><th>类型</th><th>分类</th><th>产品</th></tr></thead><tbody>${previewRows}</tbody></table>
         ${valid.length > 8 ? `<div class="kb-sub" style="margin-top:6px;">仅预览前 8 行，共 ${valid.length} 行。</div>` : ''}` : ''}
         ${errors.length ? `<div style="max-height:110px;overflow-y:auto;margin-top:8px;"><div class="field-error">${errors.map(esc).join('<br/>')}</div></div>` : ''}
+        ${warnings.length ? `<div class="hint-strip info" style="margin-top:8px;max-height:110px;overflow-y:auto;">${warnings.slice(0, 10).map(esc).join('<br/>')}${warnings.length > 10 ? `<br/>…共 ${warnings.length} 条提示` : ''}</div>` : ''}
         <div class="modal-actions">
           <button class="btn" type="button" onclick="closeModal()">取消</button>
           <button class="btn btn-primary" id="imp-go" type="button" ${valid.length ? '' : 'disabled'}>确认导入 ${valid.length} 行</button>
@@ -1169,7 +1214,7 @@ function itemForm(it, onSaved) {
     <label>报错码（可选，多个用逗号分隔）</label>
     <input type="text" id="f-code" maxlength="120" value="${esc(it.error_code || '')}" placeholder="如 ORA-12541 / 1045 / 28P01；填写后用户输入该码可直接精确命中" />
     <div class="form-row">
-      <div><label>所属产品</label><input type="text" id="f-product" value="${esc(it.product || '')}" placeholder="通用类常识可留空" /></div>
+      <div><label>所属产品</label>${productSelect('f-product', it.product || productNames()[0] || '其他')}</div>
       <div><label>所属模块</label><input type="text" id="f-module" value="${esc(it.module || '')}" /></div>
     </div>
     <div class="form-row">
@@ -1201,7 +1246,7 @@ function itemForm(it, onSaved) {
     const title = $('#f-title').value.trim();
     const content = $('#f-content').value.trim();
     const solution = $('#f-solution').value.trim();
-    const product = $('#f-product').value.trim();
+    const product = normalizeProduct($('#f-product').value);
     if (!title || !content || (kind !== '常识知识' && !solution)) {
       err.textContent = kind === '常识知识' ? '请填写标题与知识内容' : '请填写标题、问题描述与解决方案';
       err.classList.remove('hidden');
@@ -1216,7 +1261,7 @@ function itemForm(it, onSaved) {
         await DB.updateItem(it.id, {
           kind, title, content,
           solution: kind === '常识知识' ? (solution || null) : solution,
-          product: product || (kind === '常识知识' ? '通用' : '未分类'),
+          product,
           module: $('#f-module').value.trim() || null,
           category: $('#f-category').value,
           environment: $('#f-env').value.trim() || null,
@@ -1236,15 +1281,17 @@ function itemForm(it, onSaved) {
         // 管理员录入同样走自动归类 + 脱敏
         let cls = { product, module: $('#f-module').value.trim() || null, category: $('#f-category').value, tags, maskedTitle: title, maskedContent: content };
         try {
-          const c = await LLM.classifyReport(title, content);
-          cls = { ...cls, product: c.product || product, module: c.module || cls.module, category: c.category, tags: c.tags.length ? c.tags : tags, maskedTitle: c.maskedTitle, maskedContent: c.maskedContent };
+          const c = await LLM.classifyReport(title, content, productNames());
+          // 产品只接受字典内取值；模型给出不在字典的名字时保留用户所选
+          const cProduct = productNames().find((n) => n.toLowerCase() === String(c.product || '').trim().toLowerCase());
+          cls = { ...cls, product: cProduct || product, module: c.module || cls.module, category: c.category, tags: c.tags.length ? c.tags : tags, maskedTitle: c.maskedTitle, maskedContent: c.maskedContent };
         } catch (e) { toast('自动归类不可用，已按手动分类入库'); }
         const status = $('#f-status').value;
         const rows = await DB.insertReport({
           kind,
           title: cls.maskedTitle, content: cls.maskedContent,
           solution: kind === '常识知识' ? (solution || null) : solution,
-          product: cls.product || (kind === '常识知识' ? '通用' : '未分类'),
+          product: normalizeProduct(cls.product),
           module: cls.module, category: cls.category, tags: cls.tags,
           environment: $('#f-env').value.trim() || null,
           version: $('#f-version').value.trim() || null,
@@ -1299,7 +1346,8 @@ function aiIngestModal(onDone) {
     <h3>AI 智能入库</h3>
     <p style="color:var(--text-2);line-height:1.8;">粘贴产品资料、FAQ 或某个问题的处理步骤，AI 自动拆分整理成结构化知识条目（可编辑），确认后入库。建议单次 ≤ 6000 字；入库前自动脱敏并查重。</p>
     <label>所属产品 *</label>
-    <input type="text" id="ai-product" maxlength="30" placeholder="例如：aisort（资料中没有产品信息时也会按此填写）" />
+    ${productSelect('ai-product', productNames()[0] || '其他')}
+    <div class="kb-sub" style="margin-top:4px;">资料中没有产品信息时也会按此填写；如需新增产品类型，请到「产品类型」页维护。</div>
     <label>整理模型</label>
     <select id="ai-model"><option value="">加载模型列表中…</option></select>
     <label>资料 / 处理步骤文本 *</label>
@@ -1333,9 +1381,9 @@ function aiIngestModal(onDone) {
   $('#ai-parse').addEventListener('click', async () => {
     const err = $('#ai-err');
     err.classList.add('hidden');
-    const product = $('#ai-product').value.trim();
+    const product = normalizeProduct($('#ai-product').value);
     const text = material.value.trim();
-    if (!product) { err.textContent = '请填写所属产品'; err.classList.remove('hidden'); return; }
+    if (!product) { err.textContent = '请选择所属产品'; err.classList.remove('hidden'); return; }
     if (text.length < 10) { err.textContent = '请粘贴至少 10 字的资料或处理步骤文本'; err.classList.remove('hidden'); return; }
     const btn = $('#ai-parse');
     const modelSel = $('#ai-model');
@@ -1424,7 +1472,7 @@ function renderAiEntries(entries, product, onDone, parseBtn) {
         const rows = await DB.insertReport({
           kind, title, content,
           solution: kind === '常识知识' ? (solution || null) : solution,
-          product: maskSensitive(product) || '未分类',
+          product: normalizeProduct(product),
           module: maskSensitive(card.querySelector('.ai-module').value.trim()) || null,
           category: card.querySelector('.ai-cat').value,
           environment: maskSensitive(card.querySelector('.ai-env').value.trim()) || null,
@@ -1471,6 +1519,8 @@ async function renderReport(view) {
       <textarea id="rp-content" style="min-height:180px;" maxlength="1000" placeholder="请尽量包含：① 报错原文 / 日志片段；② 出现时间与频率；③ 涉及的服务、版本与环境；④ 已尝试过的处理及结果。注意：请勿包含真实 IP、账号密码与密钥，系统会在入库前自动脱敏。">${esc(prefill)}</textarea>
       <div class="char-count"><span id="rp-count">${prefill.length}</span>/1000 字（信息越完整越易命中）</div>
       <div id="rp-dup" class="hint-strip hidden"></div>
+      <label>所属产品（可选，留空则由系统自动判断）</label>
+      ${productSelect('rp-product', '', { allowBlank: true, blankText: '自动判断' })}
       <label>已尝试的处理方法${aiThinking ? '（已自动填入 AI 排查思路，可修改或补充实际执行结果）' : '（可选）'}</label>
       <textarea id="rp-tried" style="min-height:70px;" placeholder="如已尝试某些操作请填写，帮助管理员更快定位">${esc(triedPrefill)}</textarea>
       <div id="rp-error" class="field-error hidden"></div>
@@ -1515,21 +1565,24 @@ async function renderReport(view) {
     btn.disabled = true;
     btn.textContent = '自动归类中…';
     try {
+      const pickedProduct = normalizeProduct($('#rp-product').value); // 留空 → '其他'（表示未指定）
       let cls = {
-        product: '未分类', module: null, category: '其他', tags: [],
+        product: '其他', module: null, category: '其他', tags: [],
         maskedTitle: title, maskedContent: desc
       };
       try {
-        cls = await LLM.classifyReport(title, desc);
+        cls = await LLM.classifyReport(title, desc, productNames());
       } catch (e) {
         toast('自动归类暂不可用，已按默认分类提交，管理员会人工归类');
       }
+      // 用户显式选择了产品则优先；否则采用模型归类结果（已归一到字典）
+      const finalProduct = ($('#rp-product').value || '').trim() ? pickedProduct : normalizeProduct(cls.product);
       const solution = tried || '（上报时未提供解决方案，待管理员审核补充）';
       const rows = await DB.insertReport({
         title: cls.maskedTitle,
         content: cls.maskedContent,
         solution,
-        product: cls.product,
+        product: finalProduct,
         module: cls.module,
         category: cls.category,
         tags: cls.tags,
@@ -1540,14 +1593,14 @@ async function renderReport(view) {
         creator: state.name
       });
       const id = rows[0].id;
-      await DB.logOperation(state.name, '问题上报', id, JSON.stringify({ title: cls.maskedTitle, category: cls.category, product: cls.product }));
+      await DB.logOperation(state.name, '问题上报', id, JSON.stringify({ title: cls.maskedTitle, category: cls.category, product: finalProduct }));
       await refreshPendingCount();
       view.innerHTML = `
         <div class="card" style="text-align:center;padding:40px;">
           <h2 style="margin-bottom:10px;">上报成功，等待审核</h2>
           <p style="color:var(--text-2);line-height:1.9;">
             上报编号：<b>${reportNo(id)}</b> · 状态：待审核<br/>
-            自动归类结果：${catTag(cls.category)} ${plainTag(cls.product)}${cls.module ? ' ' + plainTag(cls.module) : ''}<br/>
+            自动归类结果：${catTag(cls.category)} ${plainTag(finalProduct)}${cls.module ? ' ' + plainTag(cls.module) : ''}<br/>
             ${cls.tags.length ? '关键词标签：' + cls.tags.map(plainTag).join(' ') + '<br/>' : ''}
             已对 IP、账号、密钥等敏感信息自动脱敏。管理员审核通过后将自动入库并通知你，<br/>可在「我的上报」中随时查看进度。
           </p>
@@ -1763,6 +1816,97 @@ async function renderReview(view) {
 
   await load();
   await refreshPendingCount();
+}
+
+/* ---------- 产品类型管理（管理员） ---------- */
+async function renderProductTypes(view) {
+  if (state.role !== 'admin') { view.innerHTML = '<div class="card">仅管理运维人员可访问。</div>'; return; }
+  view.innerHTML = `
+    <div class="page-title">产品类型</div>
+    <p class="page-desc">知识条目的「所属产品」只能从这里维护的类型中选择（录入 / 上报 / 导入 / AI 归类均受限于此字典）。内置类型不可删除；自定义类型若仍有条目在用也不可删除，需先把这些条目改为其他产品。</p>
+    <div class="card">
+      <div class="form-row" style="align-items:flex-end;">
+        <div><label>新增产品类型</label><input type="text" id="pt-new" maxlength="30" placeholder="如：AiSort 2.0" /></div>
+        <div style="flex:0 0 auto;"><button class="btn btn-primary" id="pt-add" type="button">添加</button></div>
+      </div>
+      <div id="pt-err" class="field-error hidden"></div>
+    </div>
+    <div class="card"><div id="pt-list"><div class="loading"><div class="spinner"></div>加载中…</div></div></div>`;
+
+  async function load() {
+    try {
+      const rows = await loadProductTypes(true);
+      const counts = await Promise.all(rows.map((t) => DB.countByProduct(t.name).catch(() => 0)));
+      state.productTypes = rows;
+      $('#pt-list').innerHTML = `<table class="tbl">
+        <thead><tr><th style="width:60px;">顺序</th><th>产品类型</th><th style="width:100px;">条目数</th><th style="width:90px;">来源</th><th>创建人 / 时间</th><th style="width:90px;">操作</th></tr></thead>
+        <tbody>${rows.map((t, i) => `
+          <tr>
+            <td class="muted">${i + 1}</td>
+            <td><b>${esc(t.name)}</b></td>
+            <td>${counts[i]}</td>
+            <td>${t.is_builtin ? '<span class="tag tag-kind-know">内置</span>' : '<span class="tag tag-plain">自定义</span>'}</td>
+            <td class="kb-sub">${esc(t.created_by || '-')}${t.created_at ? ' · ' + fmtDate(t.created_at) : ''}</td>
+            <td>${t.is_builtin ? '<span class="muted">—</span>' : `<button class="btn btn-sm" data-del="${esc(String(t.id))}" data-name="${esc(t.name)}" data-count="${counts[i]}" type="button">删除</button>`}</td>
+          </tr>`).join('')}</tbody></table>`;
+      $('#pt-list').querySelectorAll('[data-del]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const name = b.dataset.name;
+          const cnt = Number(b.dataset.count) || 0;
+          if (cnt > 0) {
+            openModal(`
+              <h3>无法删除「${esc(name)}」</h3>
+              <p style="line-height:1.8;">仍有 <b>${cnt}</b> 条知识条目的所属产品为「${esc(name)}」。请先在知识库中把这些条目批量改为其他产品，再回来删除。</p>
+              <div class="modal-actions"><button class="btn" type="button" onclick="closeModal()">知道了</button></div>`);
+            return;
+          }
+          openModal(`
+            <h3>删除产品类型「${esc(name)}」</h3>
+            <p style="line-height:1.8;">当前没有条目使用该类型，删除后新建条目将无法再选择它。确定删除？</p>
+            <div class="modal-actions">
+              <button class="btn" type="button" onclick="closeModal()">取消</button>
+              <button class="btn btn-primary" id="pt-del-ok" type="button">确认删除</button>
+            </div>`);
+          $('#pt-del-ok').addEventListener('click', async () => {
+            try {
+              await DB.deleteProductType(Number(b.dataset.del));
+              await DB.logOperation(state.name, '删除产品类型', null, name);
+              closeModal();
+              toast('已删除');
+              load();
+            } catch (e) { toast(e.message, true); closeModal(); }
+          });
+        });
+      });
+    } catch (e) {
+      $('#pt-list').innerHTML = `<div class="hint-strip">加载失败：${esc(e.message)}</div>`;
+    }
+  }
+
+  $('#pt-add').addEventListener('click', async () => {
+    const err = $('#pt-err');
+    err.classList.add('hidden');
+    const name = $('#pt-new').value.trim();
+    if (!name) { err.textContent = '请输入产品类型名称'; err.classList.remove('hidden'); return; }
+    if (name.length > 30) { err.textContent = '名称不超过 30 字'; err.classList.remove('hidden'); return; }
+    if (productNames().some((n) => n.toLowerCase() === name.toLowerCase())) { err.textContent = '该产品类型已存在（不区分大小写）'; err.classList.remove('hidden'); return; }
+    const btn = $('#pt-add');
+    btn.disabled = true;
+    try {
+      await DB.addProductType(name, state.name);
+      await DB.logOperation(state.name, '新增产品类型', null, name);
+      $('#pt-new').value = '';
+      toast('已添加');
+      load();
+    } catch (e) {
+      err.textContent = e.message; err.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('#pt-new').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#pt-add').click(); });
+
+  await load();
 }
 
 /* ---------- 向量索引（管理员） ---------- */
