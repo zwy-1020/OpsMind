@@ -157,7 +157,10 @@ const LLM = (function () {
       '只输出 JSON：{"results":[{"id":<候选id>,"score":<0~1>}]}，必须覆盖全部候选。'
     ].join('\n');
     const candText = candidates
-      .map((c) => '【id=' + c.id + '】' + c.title + ' | ' + String(c.content || '').slice(0, 120))
+      .map((c) => '【id=' + c.id + '】' + c.title
+        + ' | 产品=' + (c.product || '-') + ' | 报错码=' + (c.error_code || '-')
+        + ' | 现象=' + String(c.content || '').slice(0, 160)
+        + ' | 解决=' + String(c.solution || '').slice(0, 120))
       .join('\n');
     const user =
       '<question>' + question + '</question>\n<candidates>\n' + candText + '\n</candidates>';

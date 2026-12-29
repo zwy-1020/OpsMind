@@ -6,7 +6,8 @@ const state = {
   uid: null,
   name: null,
   role: 'user', // admin | user
-  publishedCache: null
+  publishedCache: null,
+  scoreCache: new Map()
 };
 
 const CATEGORIES = ['数据库', '网络', '系统', '应用', '中间件', '其他'];
@@ -70,6 +71,7 @@ $('#modal-mask').addEventListener('click', (e) => { if (e.target === e.currentTa
 async function refreshPublishedCache() {
   // 问答检索语料：取引用/更新时间靠前的已发布条目（库大时也能覆盖主要知识）
   state.publishedCache = await DB.listPublished(1000);
+  state.scoreCache = new Map(); // 语料更新后，语义打分缓存一并失效
   return state.publishedCache;
 }
 window.App = {
@@ -264,9 +266,17 @@ async function renderAsk(view) {
       if (candidates.length > 0) {
         // 大模型语义打分（仅 Top 10 候选片段，控制 Token）
         try {
-          const scoreMap = await LLM.scoreMatches(question, candidates.map((c) => ({
-            id: c.item.id, title: c.item.title, content: c.item.content
-          })));
+          const scoreKey = question.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+          let scoreMap = state.scoreCache.get(scoreKey);
+          if (!scoreMap) {
+            scoreMap = await LLM.scoreMatches(question, candidates.map((c) => ({
+              id: c.item.id, title: c.item.title, content: c.item.content,
+              solution: c.item.solution, error_code: c.item.error_code,
+              product: c.item.product, module: c.item.module
+            })));
+            if (state.scoreCache.size >= 100) state.scoreCache.clear();
+            state.scoreCache.set(scoreKey, scoreMap);
+          }
           usedLLM = true;
           hits = candidates
             .map((c) => ({ item: c.item, score: scoreMap.has(c.item.id) ? scoreMap.get(c.item.id) : 0 }))
