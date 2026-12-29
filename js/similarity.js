@@ -168,6 +168,25 @@
     return scored.slice(0, topK);
   };
 
+  // RRF（Reciprocal Rank Fusion）：融合两路召回的排名，不依赖两路分值可比
+  // lists: [{ key, items: [{ id, ...payload }] }]；返回融合后的 [{ id, rrf, sources }] 降序
+  window.rrfFuse = function (lists, topK, k) {
+    const K = typeof k === 'number' && k >= 0 ? k : 60;
+    const acc = new Map();
+    lists.forEach((list) => {
+      (list.items || []).forEach((it, rank) => {
+        const id = String(it.id);
+        if (!acc.has(id)) acc.set(id, { id: it.id, rrf: 0, sources: {}, payload: it });
+        const e = acc.get(id);
+        e.rrf += 1 / (K + rank + 1);
+        e.sources[list.key] = rank + 1;
+      });
+    });
+    return Array.from(acc.values())
+      .sort((a, b) => b.rrf - a.rrf)
+      .slice(0, topK);
+  };
+
   /* ---------- 报错码精确匹配 ----------
      数据库报错的本质是「错误码 → 固定成因 → 固定处理」，语义检索容易把 1045 与 1044
      混为一谈，因此单独走一条精确通道：命中后无需调用大模型（更快、更准、不耗额度）。 */

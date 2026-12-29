@@ -11,10 +11,12 @@ const DB = (function () {
   }
 
   // ---------- 知识条目 ----------
+  // 显式列清单：embedding 是 1024 维向量，不能随 select('*') 拉到前端
+  const KI_COLS = 'id,owner_id,title,content,product,module,category,solution,environment,version,tags,vector_id,similarity_ref,source,status,reporter,report_time,auditor,audit_time,audit_opinion,cite_count,creator,kind,error_code,created_at,updated_at,embedding_model,embedding_at';
   function listPublished(limit) {
     return cloud.database
       .from('knowledge_items')
-      .select('*')
+      .select(KI_COLS)
       .eq('status', '已发布')
       .order('cite_count', { ascending: false })
       .order('updated_at', { ascending: false })
@@ -26,7 +28,7 @@ const DB = (function () {
   function listVisible(filters) {
     let q = cloud.database
       .from('knowledge_items')
-      .select('*', { count: 'exact' })
+      .select(KI_COLS, { count: 'exact' })
       .order('updated_at', { ascending: false })
       .limit(filters && filters.limit ? filters.limit : 200);
     if (filters) {
@@ -70,7 +72,7 @@ const DB = (function () {
     const from = (p - 1) * size;
     let q = cloud.database
       .from('knowledge_items')
-      .select('*', { count: 'exact' })
+      .select(KI_COLS, { count: 'exact' })
       .order('updated_at', { ascending: false })
       .order('id', { ascending: false })
       .range(from, from + size - 1);
@@ -117,7 +119,7 @@ const DB = (function () {
     if (!ids || !ids.length) return Promise.resolve([]);
     return cloud.database
       .from('knowledge_items')
-      .select('*')
+      .select(KI_COLS)
       .in('id', ids)
       .then((r) => unwrap(r, '查询条目'));
   }
@@ -156,7 +158,7 @@ const DB = (function () {
   function getItem(id) {
     return cloud.database
       .from('knowledge_items')
-      .select('*')
+      .select(KI_COLS)
       .eq('id', id)
       .maybeSingle()
       .then((r) => unwrap(r, '查询条目详情'));
@@ -167,7 +169,7 @@ const DB = (function () {
     return cloud.database
       .from('knowledge_items')
       .insert(payload)
-      .select()
+      .select(KI_COLS)
       .then((r) => unwrap(r, '提交问题上报'));
   }
 
@@ -176,7 +178,7 @@ const DB = (function () {
       .from('knowledge_items')
       .update(patch)
       .eq('id', id)
-      .select()
+      .select(KI_COLS)
       .then((r) => {
         const rows = unwrap(r, '更新条目');
         if (Array.isArray(rows) && rows.length === 0) {
@@ -286,6 +288,60 @@ const DB = (function () {
       .then((r) => unwrap(r, '查询操作日志'));
   }
 
+  // ---------- 向量检索（pgvector） ----------
+  // 调用 SECURITY DEFINER 函数 kb_vector_search；queryVec 为 pgvector 字面量 '[...]'
+  async function vectorSearch(queryVec, topK, minSim) {
+    const r = await cloud.database.rpc('kb_vector_search', {
+      query_vec: queryVec,
+      match_count: Math.min(200, Math.max(1, topK || 50)),
+      min_sim: typeof minSim === 'number' ? minSim : 0.3
+    });
+    const rows = unwrap(r, '向量检索');
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  // 写入单条向量（管理员或本人；受 RLS 约束）
+  function setEmbedding(id, vectorLiteral, modelName) {
+    return cloud.database
+      .from('knowledge_items')
+      .update({ embedding: vectorLiteral, embedding_model: modelName, embedding_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('id,embedding_model')
+      .then((r) => {
+        const rows = unwrap(r, '写入向量');
+        return Array.isArray(rows) && rows.length ? rows[0] : null;
+      });
+  }
+
+  // 需要建向量的条目：已发布且（无向量 或 向量来自其他模型）；只取建向量所需字段
+  function listMissingEmbedding(modelName, limit) {
+    const cond = modelName
+      ? 'embedding.is.null,embedding_model.neq.' + encodeURIComponent(modelName)
+      : 'embedding.is.null';
+    return cloud.database
+      .from('knowledge_items')
+      .select('id,title,content,solution,product,module,error_code,tags,kind,embedding_model')
+      .eq('status', '已发布')
+      .or(cond)
+      .order('cite_count', { ascending: false })
+      .limit(Math.min(500, limit || 100))
+      .then((r) => unwrap(r, '查询待建向量条目'));
+  }
+
+  // 向量覆盖统计：已发布总数 / 已建向量数（head 请求只取 count，不拉数据）
+  async function embeddingStats() {
+    const countOf = (q) => q.then((r) => {
+      if (r.error) unwrap(r, '统计');
+      return typeof r.count === 'number' ? r.count : 0;
+    });
+    const base = cloud.database.from('knowledge_items').select('id', { count: 'exact', head: true }).eq('status', '已发布');
+    const [published, embedded] = await Promise.all([
+      countOf(base),
+      countOf(cloud.database.from('knowledge_items').select('id', { count: 'exact', head: true }).eq('status', '已发布').not('embedding', 'is', null))
+    ]);
+    return { published, embedded };
+  }
+
   return {
     listPublished,
     listVisible,
@@ -296,6 +352,10 @@ const DB = (function () {
     getTagsByIds,
     updateItems,
     deleteItems,
+    vectorSearch,
+    setEmbedding,
+    listMissingEmbedding,
+    embeddingStats,
     getItem,
     insertReport,
     updateItem,

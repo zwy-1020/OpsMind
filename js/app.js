@@ -74,6 +74,25 @@ async function refreshPublishedCache() {
   state.scoreCache = new Map(); // 语料更新后，语义打分缓存一并失效
   return state.publishedCache;
 }
+
+// 条目入库/编辑/审核发布后自动生成向量（需管理员已配置 embedding；后台静默执行，失败不影响主流程）
+function ensureEmbedding(items) {
+  const list = (Array.isArray(items) ? items : [items]).filter((it) => it && it.id != null);
+  if (!list.length || !window.EMBEDDING || !window.EMBEDDING.isConfigured()) return Promise.resolve(0);
+  const cfg = window.EMBEDDING.getConfig();
+  return window.EMBEDDING.embedBatch(list.map((it) => window.EMBEDDING.itemToText(it)))
+    .then(async (vecs) => {
+      let n = 0;
+      for (let i = 0; i < list.length; i++) {
+        try {
+          const r = await DB.setEmbedding(list[i].id, window.EMBEDDING.toVectorLiteral(vecs[i]), cfg.model);
+          if (r && r.id != null) n++; // 0 行（无权限/不存在）不计入
+        } catch (e) { /* 单条失败跳过，可在「向量索引」里补建 */ }
+      }
+      return n;
+    })
+    .catch(() => 0);
+}
 window.App = {
   async logUsage(endpoint, modelId, usage) {
     await DB.logOperation(state.name, 'llm_call', endpoint, JSON.stringify({
@@ -153,6 +172,7 @@ const NAV_DEFS = [
   { sep: '管理运维' },
   { hash: '#/review', label: '审核中心', roles: ['admin'], badge: () => state.pendingCount },
   { hash: '#/users', label: '用户管理', roles: ['admin'] },
+  { hash: '#/vectors', label: '向量索引', roles: ['admin'] },
   { hash: '#/logs', label: '操作日志', roles: ['admin'] }
 ];
 async function refreshPendingCount() {
@@ -195,7 +215,7 @@ function route() {
   view.innerHTML = '<div class="loading"><div class="spinner"></div>加载中…</div>';
   const pages = {
     '#/ask': renderAsk, '#/kb': renderKb, '#/report': renderReport, '#/mine': renderMine,
-    '#/review': renderReview, '#/users': renderUsers, '#/logs': renderLogs
+    '#/review': renderReview, '#/users': renderUsers, '#/vectors': renderVectors, '#/logs': renderLogs
   };
   const fn = pages[hash] || renderAsk;
   Promise.resolve(fn(view)).catch((e) => {
@@ -261,10 +281,34 @@ async function renderAsk(view) {
         exactMode = true;
         hits = exactHits.map((h) => ({ item: h.item, score: 1, exact: true, code: h.code }));
       }
-      // ② 未命中错误码时走「本地召回 + 模型语义打分」
-      const candidates = exactMode ? [] : window.rankCandidates(question, published, 10).filter((c) => c.localScore > 0.03);
+      // ② 未命中错误码：向量召回（已配置 embedding 时）+ 关键词召回 并行执行 → RRF 融合
+      let vecError = null;
+      let vecCount = 0;
+      let candidates = [];
+      if (!exactMode) {
+        const kwTask = Promise.resolve().then(() => window.rankCandidates(question, published, 30));
+        const vecTask = (window.EMBEDDING && window.EMBEDDING.isConfigured())
+          ? window.EMBEDDING.embedQuery(question)
+            .then((vec) => DB.vectorSearch(window.EMBEDDING.toVectorLiteral(vec), 50, 0.30))
+            .catch((e) => { vecError = e.message; return []; })
+          : Promise.resolve([]);
+        const [kwHits, vecRows] = await Promise.all([kwTask, vecTask]);
+        vecCount = Array.isArray(vecRows) ? vecRows.length : 0;
+        const localById = new Map(kwHits.map((c) => [String(c.item.id), c.localScore]));
+        candidates = window.rrfFuse([
+          { key: 'kw', items: kwHits.map((c) => ({ id: c.item.id })) },
+          { key: 'vec', items: (vecRows || []).map((r) => ({ id: r.id })) }
+        ], 12).map((f) => {
+          // 向量命中但不在本地缓存里的条目按 id 回查，补全渲染所需字段
+          const item = published.find((it) => String(it.id) === String(f.id)) || null;
+          if (!item) return null;
+          return { item, localScore: localById.has(String(f.id)) ? localById.get(String(f.id)) : 0.05, rrf: f.rrf, sources: f.sources };
+        }).filter(Boolean);
+        // 向量不可用（未配置/接口失败）时回退纯关键词链路：仅保留有词面相关性的候选
+        if (vecCount === 0) candidates = candidates.filter((c) => c.localScore > 0.03);
+      }
       if (candidates.length > 0) {
-        // 大模型语义打分（仅 Top 10 候选片段，控制 Token）
+        // 大模型语义打分（仅 Top 候选片段，控制 Token）
         try {
           const scoreKey = question.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
           let scoreMap = state.scoreCache.get(scoreKey);
@@ -298,9 +342,10 @@ async function renderAsk(view) {
       for (const h of hits) DB.incrementCite(h.item.id).catch(() => {});
       DB.logOperation(state.name, '智能问答', null, JSON.stringify({
         question_len: question.length, hits: hits.length,
-        mode: exactMode ? 'exact-code' : (usedLLM ? 'llm' : 'lexical')
+        mode: exactMode ? 'exact-code' : (vecCount > 0 ? 'hybrid' : (usedLLM ? 'llm' : 'lexical')),
+        vec_hits: vecCount, vec_error: vecError ? String(vecError).slice(0, 120) : null
       }));
-      renderAskResult(box, question, hits, { usedLLM, llmError, exactMode });
+      renderAskResult(box, question, hits, { usedLLM, llmError, exactMode, vecCount, vecError });
     } catch (e) {
       box.innerHTML = `<div class="card"><div class="hint-strip">问答失败：${esc(e.message)}</div></div>`;
     } finally {
@@ -350,7 +395,11 @@ function renderAskResult(box, question, hits, meta) {
     : meta.usedLLM
       ? ''
       : `<div class="hint-strip">大模型语义打分暂不可用（${esc(meta.llmError || '未知原因')}），已降级为关键词匹配，结果仅供参考。</div>`;
-  box.innerHTML = note + hits.map((h) => {
+  // 向量检索失败提示独立于 LLM 分支（两者互不影响）
+  const vecNote = meta.vecError
+    ? `<div class="hint-strip info">向量检索不可用（${esc(meta.vecError)}），本次已自动回退为关键词检索。</div>`
+    : '';
+  box.innerHTML = note + vecNote + hits.map((h) => {
     const it = h.item;
     const pct = Math.round(h.score * 100);
     const mid = h.score < 0.92 ? ' mid' : '';
@@ -1056,15 +1105,18 @@ function importModal(onDone) {
         try {
           const CHUNK = 20;
           let inserted = 0;
+          const insertedRows = [];
           for (let i = 0; i < valid.length; i += CHUNK) {
             const rows = valid.slice(i, i + CHUNK);
-            await cloud.database.from('knowledge_items').insert(rows);
+            const res = await cloud.database.from('knowledge_items').insert(rows).select('id');
             inserted += rows.length;
+            (Array.isArray(res && res.data) ? res.data : []).forEach((r, idx) => insertedRows.push(Object.assign({ id: r.id }, rows[idx])));
           }
           await DB.logOperation(state.name, '批量导入', null, `导入 ${inserted} 条（跳过 ${errors.length} 条）`);
           toast(`导入完成：${inserted} 条已入库`);
           closeModal();
           await refreshPublishedCache().catch(() => {});
+          ensureEmbedding(insertedRows); // 后台静默建向量
           onDone && onDone();
         } catch (err) {
           toast('导入失败：' + err.message, true);
@@ -1175,6 +1227,10 @@ function itemForm(it, onSaved) {
         });
         await DB.insertAuditLog({ knowledge_id: it.id, auditor: state.name, action: '修改', opinion: '编辑条目' });
         await DB.logOperation(state.name, '编辑条目', it.id, title);
+        // 已发布条目内容变更后同步刷新向量（后台静默）
+        if (it.status === '已发布') {
+          ensureEmbedding(Object.assign({}, it, { kind, title, content, solution, product, tags, error_code: $('#f-code').value.trim() || null, module: $('#f-module').value.trim() || null }));
+        }
         toast('已保存');
       } else {
         // 管理员录入同样走自动归类 + 脱敏
@@ -1198,6 +1254,7 @@ function itemForm(it, onSaved) {
           creator: state.name
         });
         await DB.logOperation(state.name, '新增录入', rows[0].id, cls.maskedTitle);
+        if (rows[0].status === '已发布') ensureEmbedding(rows[0]); // 后台静默建向量
         toast('已入库');
       }
       closeModal();
@@ -1379,6 +1436,7 @@ function renderAiEntries(entries, product, onDone, parseBtn) {
           creator: state.name
         });
         await DB.logOperation(state.name, 'AI 智能入库', rows[0].id, title);
+        ensureEmbedding(rows[0]); // 后台静默建向量
         saved++;
       }
       toast(`已入库 ${saved} 条${skipped ? `，跳过 ${skipped} 条（重复或必填缺失）` : ''}`);
@@ -1633,6 +1691,7 @@ async function renderReview(view) {
         });
         await DB.insertAuditLog({ knowledge_id: id, auditor: state.name, action: '通过', opinion: $('#au-opinion').value.trim() || null });
         await DB.logOperation(state.name, '审核通过', id, it.title);
+        ensureEmbedding(it); // 审核通过即发布，后台静默建向量
         toast('已通过并入库，上报人可在"我的上报"查看结果');
         closeModal();
         await refreshPublishedCache().catch(() => {});
@@ -1704,6 +1763,186 @@ async function renderReview(view) {
 
   await load();
   await refreshPendingCount();
+}
+
+/* ---------- 向量索引（管理员） ---------- */
+async function renderVectors(view) {
+  if (state.role !== 'admin') { view.innerHTML = '<div class="card">仅管理运维人员可访问。</div>'; return; }
+  const E = window.EMBEDDING;
+  const cfg = (E && E.getConfig()) || { preset: 'zhipu', baseUrl: '', model: '', apiKey: '', dims: 1024 };
+  const presetKeys = Object.keys(E.PRESETS);
+  view.innerHTML = `
+    <div class="page-title">向量索引</div>
+    <p class="page-desc">配置 embedding 接口后，问答检索将启用「向量召回 + 关键词召回 RRF 融合 + 模型精排」，显著提升口语化描述的命中率；未配置或接口不可用时自动回退为关键词检索。入库 / 编辑 / 审核通过的条目会自动生成向量，存量条目请在此补建。</p>
+    <div class="card">
+      <div class="lbl" style="font-weight:600;margin-bottom:8px;">Embedding 接口配置</div>
+      <div class="form-row">
+        <div><label>服务商预设</label>
+          <select id="vec-preset">${presetKeys.map((k) => `<option value="${k}" ${cfg.preset === k ? 'selected' : ''}>${esc(E.PRESETS[k].label)}</option>`).join('')}</select></div>
+        <div><label>API Key</label><input type="password" id="vec-key" value="${esc(cfg.apiKey || '')}" placeholder="填写后保存在本机浏览器，不会上传" autocomplete="off" /></div>
+      </div>
+      <div class="form-row">
+        <div><label>接口地址（OpenAI 兼容 /v1）</label><input type="text" id="vec-url" value="${esc(cfg.baseUrl || '')}" placeholder="https://open.bigmodel.cn/api/paas/v4" /></div>
+        <div><label>模型名</label><input type="text" id="vec-model" value="${esc(cfg.model || '')}" placeholder="embedding-3" /></div>
+      </div>
+      <div class="hint-strip info" style="margin:10px 0;">
+        <b>安全提示：</b>Key 仅保存在<b>当前浏览器</b>（localStorage），不会写入数据库或代码；但向量补建与问答检索均由浏览器直接调用该接口，请使用有额度上限的 Key。向量维度固定为 <b>${E.VECTOR_DIM}</b>，更换模型后需重新补建。
+      </div>
+      <div class="modal-actions" style="justify-content:flex-start;">
+        <button class="btn" id="vec-test" type="button">测试连通</button>
+        <button class="btn btn-primary" id="vec-save" type="button">保存配置</button>
+        <button class="btn" id="vec-clear" type="button" ${cfg.baseUrl ? '' : 'disabled'}>清除配置</button>
+        <span id="vec-test-result" class="kb-sub"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div><div class="lbl" style="font-weight:600;">向量覆盖率</div><div class="kb-sub" id="vec-stats">统计中…</div></div>
+        <div>
+          <button class="btn btn-primary" id="vec-build" type="button">补建缺失向量</button>
+          <button class="btn" id="vec-rebuild" type="button" title="忽略已有向量，全部重新生成">全量重建</button>
+        </div>
+      </div>
+      <div id="vec-progress" class="kb-sub" style="margin-top:10px;"></div>
+    </div>`;
+
+  function readForm() {
+    const preset = $('#vec-preset').value;
+    const p = E.PRESETS[preset] || E.PRESETS.custom;
+    const baseUrl = $('#vec-url').value.trim();
+    const model = $('#vec-model').value.trim();
+    return {
+      preset, baseUrl: baseUrl || p.baseUrl, model: model || p.model,
+      apiKey: $('#vec-key').value.trim(), dims: E.VECTOR_DIM
+    };
+  }
+  $('#vec-preset').addEventListener('change', () => {
+    const p = E.PRESETS[$('#vec-preset').value] || E.PRESETS.custom;
+    $('#vec-url').value = p.baseUrl; $('#vec-model').value = p.model;
+  });
+
+  async function loadStats() {
+    try {
+      const s = await DB.embeddingStats();
+      const pct = s.published ? Math.round(s.embedded / s.published * 100) : 0;
+      const cur = E.getConfig();
+      let pending = '';
+      if (cur) {
+        const miss = await DB.listMissingEmbedding(cur.model, 1);
+        pending = miss.length ? '，存在模型不一致或缺失的向量待补建' : '';
+      } else {
+        pending = '，尚未配置接口';
+      }
+      $('#vec-stats').innerHTML = `已发布 <b>${s.published}</b> 条 · 已建向量 <b>${s.embedded}</b> 条（${pct}%）${pending}`;
+    } catch (e) {
+      $('#vec-stats').textContent = '统计失败：' + e.message;
+    }
+  }
+
+  $('#vec-test').addEventListener('click', async () => {
+    const btn = $('#vec-test'); const out = $('#vec-test-result');
+    const f = readForm();
+    if (!f.baseUrl || !f.model) { out.textContent = '请先填写接口地址与模型名'; return; }
+    if (!f.apiKey) { out.textContent = '请先填写 API Key'; return; }
+    btn.disabled = true; out.textContent = '测试中…';
+    const r = await E.testConnection(f);
+    out.textContent = r.ok ? `✓ ${r.message}，耗时 ${r.latencyMs} ms` : `✗ ${r.message}`;
+    out.style.color = r.ok ? '#15803d' : '#b91c1c';
+    btn.disabled = false;
+  });
+
+  $('#vec-save').addEventListener('click', async () => {
+    const f = readForm();
+    if (!f.baseUrl || !f.model || !f.apiKey) { toast('请完整填写接口地址、模型名与 API Key', true); return; }
+    const prev = E.getConfig();
+    E.setConfig(f);
+    toast('配置已保存');
+    if (!prev || prev.model !== f.model) state.scoreCache = new Map();
+    await loadStats();
+    await DB.logOperation(state.name, '向量索引配置', null, `${f.preset}/${f.model}`).catch(() => {});
+  });
+
+  $('#vec-clear').addEventListener('click', () => {
+    openModal(`
+      <h3>清除 embedding 配置</h3>
+      <p style="line-height:1.7;">清除后问答将回退为关键词检索，已生成的向量数据保留在数据库中，重新配置即可继续使用。</p>
+      <div class="modal-actions">
+        <button class="btn" type="button" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" id="vec-clear-ok" type="button">确认清除</button>
+      </div>`);
+    $('#vec-clear-ok').addEventListener('click', () => {
+      E.clearConfig();
+      closeModal();
+      toast('已清除配置');
+      DB.logOperation(state.name, '清除向量索引配置', null, '').catch(() => {});
+      renderVectors(view);
+    });
+  });
+
+  // 分批补建：每批 20 条，带进度；可中途停止
+  let building = false;
+  async function buildMissing(rebuild) {
+    if (!E.isConfigured()) { toast('请先保存 embedding 接口配置', true); return; }
+    if (building) return;
+    building = true;
+    const cfgNow = E.getConfig();
+    const btnBuild = $('#vec-build'); const btnRebuild = $('#vec-rebuild'); const prog = $('#vec-progress');
+    btnBuild.disabled = true; btnRebuild.disabled = true;
+    let done = 0, failed = 0, batch = 0;
+    const t0 = Date.now();
+    try {
+      // 全量重建：先把已发布条目的向量清空（管理员），再走补建流程
+      if (rebuild) {
+        prog.textContent = '正在清除旧向量…';
+        await cloud.database.from('knowledge_items').update({ embedding: null, embedding_model: null, embedding_at: null }).eq('status', '已发布').not('embedding', 'is', null);
+      }
+      while (true) {
+        batch++;
+        const rows = await DB.listMissingEmbedding(rebuild ? null : cfgNow.model, 20);
+        if (!rows.length) break;
+        prog.textContent = `第 ${batch} 批处理中… 已完成 ${done} 条${failed ? '，失败 ' + failed + ' 条' : ''}`;
+        try {
+          const vecs = await E.embedBatch(rows.map((it) => E.itemToText(it)));
+          for (let i = 0; i < rows.length; i++) {
+            try {
+              const r = await DB.setEmbedding(rows[i].id, E.toVectorLiteral(vecs[i]), cfgNow.model);
+              if (r && r.id != null) done++; else failed++;
+            } catch (e) { failed++; }
+          }
+        } catch (e) {
+          failed += rows.length;
+          prog.textContent = `第 ${batch} 批失败：${e.message}`;
+          break;
+        }
+        prog.textContent = `第 ${batch} 批完成 · 累计 ${done} 条${failed ? '，失败 ' + failed + ' 条' : ''}`;
+      }
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      prog.textContent = `完成：本次生成 ${done} 条向量${failed ? '，失败 ' + failed + ' 条' : ''}，耗时 ${secs} 秒`;
+      toast(`向量补建完成：${done} 条`);
+      await DB.logOperation(state.name, rebuild ? '向量全量重建' : '向量补建', null, `done=${done}, failed=${failed}`).catch(() => {});
+      await refreshPublishedCache().catch(() => {});
+    } catch (e) {
+      prog.textContent = '补建中断：' + e.message;
+      toast(e.message, true);
+    } finally {
+      building = false;
+      btnBuild.disabled = false; btnRebuild.disabled = false;
+      await loadStats();
+    }
+  }
+  $('#vec-build').addEventListener('click', () => buildMissing(false));
+  $('#vec-rebuild').addEventListener('click', () => {
+    openModal(`
+      <h3>全量重建向量</h3>
+      <p style="line-height:1.7;">将清除所有已发布条目的现有向量并重新生成，期间问答检索可能短暂回退为关键词模式。条目较多时会消耗较多 embedding 额度，确定继续？</p>
+      <div class="modal-actions">
+        <button class="btn" type="button" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" id="vec-rebuild-ok" type="button">确认重建</button>
+      </div>`);
+    $('#vec-rebuild-ok').addEventListener('click', () => { closeModal(); buildMissing(true); });
+  });
+
+  await loadStats();
 }
 
 /* ---------- 用户管理（管理员） ---------- */
