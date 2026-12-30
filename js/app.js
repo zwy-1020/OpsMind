@@ -819,7 +819,7 @@ function exportKbExcel(list, meta) {
     ['操作人', state.name || ''],
     ['导出范围', meta && meta.selected ? '已勾选条目' : '当前筛选条件下的全部条目'],
     ['导出条数', String(list.length)],
-    ['再导入提示', '本文件列与批量导入模板一致，可直接用于「批量导入」；导入后状态为「已发布」，引用次数从 0 开始。'],
+    ['再导入提示', '本文件列与批量导入模板一致，可直接用于「批量导入」；标题相同的行会覆盖更新原条目（引用次数保留），标题不同的行新增。'],
     ['脱敏说明', '导出内容为库内已脱敏数据（IP 保留首段，账号/密码/密钥替换为 ***）。']
   ]);
   note['!cols'] = [{ wch: 14 }, { wch: 90 }];
@@ -1030,7 +1030,7 @@ function downloadTemplate() {
     ['4. 报错码列用于精确命中：一行可填多个码，用逗号分隔（如 ORA-12541,ORA-12170 / 1045 / 28P01）。用户提问含该码时直接命中本条，无需大模型语义匹配。'],
     ['5. 标签用逗号分隔，最多 6 个。'],
     ['6. 请勿在内容中放置真实 IP、账号、密码、密钥；系统导入时会自动脱敏（IP 保留首段，凭据值替换为 ***）。'],
-    ['7. 标题与库内已有条目重复的行会被跳过；同一次导入中标题重复的行也只保留第一条。'],
+    ['7. 标题与库内已有条目相同的行将<b>覆盖更新</b>原条目（仅更新 Excel 中的内容字段，引用次数、创建人、创建时间保留）；同一文件内标题重复时以最后一行为准。'],
     ['8. 导入后条目立即发布（来源：管理员录入），可在知识库列表中编辑或删除。']
   ]);
   help['!cols'] = [{ wch: 90 }];
@@ -1042,7 +1042,7 @@ function downloadTemplate() {
 function importModal(onDone) {
   openModal(`
     <h3>Excel 批量导入</h3>
-    <p style="color:var(--text-2);line-height:1.8;">请先点击「知识库 → 下载模板」获取模板并按说明填写，再选择填写好的 .xlsx 文件。<br/>导入内容将自动脱敏并立即发布；与库内或本文件内标题重复的行会被跳过。</p>
+    <p style="color:var(--text-2);line-height:1.8;">请先点击「知识库 → 下载模板」获取模板并按说明填写，再选择填写好的 .xlsx 文件。<br/>导入内容将自动脱敏并立即发布；<b>标题与库内相同的行会覆盖更新原条目</b>（保留引用次数与创建信息），标题不同的行新增。同一文件内标题重复时以最后一行为准。</p>
     <input type="file" id="imp-file" accept=".xlsx,.xls" style="margin:14px 0;" />
     <div id="imp-preview"></div>
     <div class="modal-actions">
@@ -1085,11 +1085,12 @@ function importModal(onDone) {
       const dataRows = grid.slice(1).filter((r) => r.some((c) => String(c).trim() !== ''));
       if (!dataRows.length) throw new Error('没有数据行');
 
-      // 解析 + 校验（查重只取标题，支持大库）
-      const seenTitles = new Set(await DB.listTitles(3000));
-      const valid = [];
+      // 解析 + 校验：按标题建立「文件内映射」，同一文件内重复标题以最后一行为准（后面的行覆盖前面的）
+      const titleMap = await DB.listTitleMap(5000); // title -> {id,status,updated_at}
+      const fileRows = new Map(); // title -> parsed row（保持首次出现顺序，内容取最后一次）
       const errors = [];
       const warnings = []; // 不阻断导入的提示（如产品名归一）
+      const dupInFile = [];
       for (let i = 0; i < dataRows.length; i++) {
         const r = dataRows[i];
         const rowNo = i + 2;
@@ -1104,14 +1105,12 @@ function importModal(onDone) {
         if (!title || !content) { errors.push(`第 ${rowNo} 行：标题或知识内容为空`); continue; }
         if (title.length > 80) { errors.push(`第 ${rowNo} 行：标题超过 80 字`); continue; }
         if (kind !== '常识知识' && !solution) { errors.push(`第 ${rowNo} 行：${kind}必须填写解决方案`); continue; }
-        if (seenTitles.has(title)) { errors.push(`第 ${rowNo} 行：标题「${title.slice(0, 30)}…」与库内/前面行重复，已跳过`); continue; }
-        seenTitles.add(title);
         const rawProduct = get('product');
         const product = normalizeProduct(rawProduct);
         if (rawProduct && !productNames().some((n) => n.toLowerCase() === rawProduct.trim().toLowerCase())) {
           warnings.push(`第 ${rowNo} 行：产品「${rawProduct.slice(0, 20)}」不在产品类型中，已归入「其他」`);
         }
-        valid.push({
+        const row = {
           title, content, solution: solution || null,
           product,
           module: maskSensitive(get('module')) || null,
@@ -1119,54 +1118,112 @@ function importModal(onDone) {
           error_code: get('code') || null,
           environment: maskSensitive(get('env')) || null,
           version: get('version') || null,
-          kind, source: '管理员录入', status: '已发布',
-          creator: state.name, auditor: state.name,
-          audit_time: new Date().toISOString()
-        });
+          kind,
+          _rowNo: rowNo
+        };
+        if (fileRows.has(title)) dupInFile.push(title);
+        fileRows.set(title, row);
       }
-      // 预览
-      const previewRows = valid.slice(0, 8).map((v) => `
-        <tr><td>${esc(v.title.slice(0, 26))}${v.title.length > 26 ? '…' : ''}</td>
+      // 分流：库内已有 → 覆盖更新；否则 → 新增
+      // 覆盖时原状态为待审核/草稿/已驳回 的条目顺带发布（管理员导入即明确的发布意图）；已发布/已归档保留原状态
+      const PUBLISH_ON_OVERWRITE = new Set(['草稿', '待审核', '已通过', '已驳回']);
+      const inserts = [];
+      const updates = [];
+      let toPublish = 0;
+      for (const row of fileRows.values()) {
+        const existing = titleMap.get(row.title);
+        if (existing) {
+          const publish = PUBLISH_ON_OVERWRITE.has(existing.status);
+          if (publish) toPublish++;
+          updates.push(Object.assign({ _id: existing.id, _prevStatus: existing.status, _publish: publish }, row));
+        } else {
+          inserts.push(Object.assign({
+            source: '管理员录入', status: '已发布',
+            creator: state.name, auditor: state.name,
+            audit_time: new Date().toISOString()
+          }, row));
+        }
+      }
+      if (dupInFile.length) {
+        warnings.push(`文件内有 ${dupInFile.length} 个标题重复出现，已按最后一行为准：${dupInFile.slice(0, 5).map((t) => '「' + t.slice(0, 16) + '」').join(' ')}${dupInFile.length > 5 ? ' …' : ''}`);
+      }
+      const total = inserts.length + updates.length;
+      // 预览：新增 / 覆盖 分开展示
+      const rowHtml = (v, tag) => `
+        <tr><td>${tag}</td><td>${esc(v.title.slice(0, 26))}${v.title.length > 26 ? '…' : ''}</td>
         <td>${kindTag(v.kind)}</td><td>${catTag(v.category)}</td>
-        <td>${esc(v.product)}</td></tr>`).join('');
+        <td>${esc(v.product)}</td></tr>`;
+      const previewRows = [
+        ...updates.slice(0, 8).map((v) => rowHtml(v, '<span class="tag tag-kind-know">覆盖</span>')),
+        ...inserts.slice(0, Math.max(0, 8 - Math.min(updates.length, 8))).map((v) => rowHtml(v, '<span class="tag tag-plain">新增</span>'))
+      ].join('');
+      const previewed = Math.min(updates.length, 8) + Math.min(inserts.length, Math.max(0, 8 - Math.min(updates.length, 8)));
+      const summary = total
+        ? `新增 <b>${inserts.length}</b> 条，覆盖 <b>${updates.length}</b> 条${errors.length ? `，跳过 <b>${errors.length}</b> 行（见下方）` : ''}。`
+        : `无可导入的有效数据行${errors.length ? `，跳过 <b>${errors.length}</b> 行（见下方）` : ''}。`;
       box.innerHTML = `
-        <div class="hint-strip ${errors.length ? '' : 'info'}">
-          共解析 <b>${dataRows.length}</b> 行：可导入 <b>${valid.length}</b> 行${errors.length ? `，跳过 <b>${errors.length}</b> 行（见下方）` : ''}。
-          确认后导入的条目将立即发布，内容已自动脱敏。
+        <div class="hint-strip ${errors.length || !total ? '' : 'info'}">
+          共解析 <b>${dataRows.length}</b> 行：${summary}
+          ${updates.length ? '<br/>覆盖仅更新 Excel 中的内容字段，引用次数、创建人、创建时间等系统信息保留；审核人与更新时间刷新为当前。' : ''}
+          ${toPublish ? `<br/>其中 <b>${toPublish}</b> 条原状态为草稿/待审核/已驳回，覆盖后将直接发布。` : ''}
+          ${inserts.length ? '<br/>新增条目导入后立即发布，内容已自动脱敏。' : ''}
         </div>
-        ${previewRows ? `<table class="tbl"><thead><tr><th>标题</th><th>类型</th><th>分类</th><th>产品</th></tr></thead><tbody>${previewRows}</tbody></table>
-        ${valid.length > 8 ? `<div class="kb-sub" style="margin-top:6px;">仅预览前 8 行，共 ${valid.length} 行。</div>` : ''}` : ''}
+        ${previewRows ? `<table class="tbl"><thead><tr><th style="width:60px;">动作</th><th>标题</th><th>类型</th><th>分类</th><th>产品</th></tr></thead><tbody>${previewRows}</tbody></table>
+        ${total > previewed ? `<div class="kb-sub" style="margin-top:6px;">仅预览 ${previewed} 行，共 ${total} 行。</div>` : ''}` : ''}
         ${errors.length ? `<div style="max-height:110px;overflow-y:auto;margin-top:8px;"><div class="field-error">${errors.map(esc).join('<br/>')}</div></div>` : ''}
         ${warnings.length ? `<div class="hint-strip info" style="margin-top:8px;max-height:110px;overflow-y:auto;">${warnings.slice(0, 10).map(esc).join('<br/>')}${warnings.length > 10 ? `<br/>…共 ${warnings.length} 条提示` : ''}</div>` : ''}
         <div class="modal-actions">
           <button class="btn" type="button" onclick="closeModal()">取消</button>
-          <button class="btn btn-primary" id="imp-go" type="button" ${valid.length ? '' : 'disabled'}>确认导入 ${valid.length} 行</button>
+          <button class="btn btn-primary" id="imp-go" type="button" ${total ? '' : 'disabled'}>确认导入（新增 ${inserts.length} / 覆盖 ${updates.length}）</button>
         </div>`;
-      if (!valid.length) return;
+      if (!total) return;
       $('#imp-go').addEventListener('click', async () => {
         const btn = $('#imp-go');
         btn.disabled = true;
         btn.textContent = '导入中…';
         try {
+          let inserted = 0, updated = 0;
+          const touched = []; // 用于建向量
           const CHUNK = 20;
-          let inserted = 0;
-          const insertedRows = [];
-          for (let i = 0; i < valid.length; i += CHUNK) {
-            const rows = valid.slice(i, i + CHUNK);
+          // ① 新增
+          for (let i = 0; i < inserts.length; i += CHUNK) {
+            const rows = inserts.slice(i, i + CHUNK).map((v) => {
+              const o = Object.assign({}, v); delete o._rowNo; return o;
+            });
             const res = await cloud.database.from('knowledge_items').insert(rows).select('id');
             inserted += rows.length;
-            (Array.isArray(res && res.data) ? res.data : []).forEach((r, idx) => insertedRows.push(Object.assign({ id: r.id }, rows[idx])));
+            (Array.isArray(res && res.data) ? res.data : []).forEach((r, idx) => touched.push(Object.assign({ id: r.id, status: '已发布' }, rows[idx])));
           }
-          await DB.logOperation(state.name, '批量导入', null, `导入 ${inserted} 条（跳过 ${errors.length} 条）`);
-          toast(`导入完成：${inserted} 条已入库`);
+          // ② 覆盖：逐条按 id 更新（仅 Excel 字段 + 审核人/更新时间）
+          const now = new Date().toISOString();
+          for (const v of updates) {
+            const patch = {
+              kind: v.kind, title: v.title, content: v.content,
+              solution: v.kind === '常识知识' ? (v.solution || null) : v.solution,
+              product: v.product, module: v.module, category: v.category,
+              environment: v.environment, version: v.version, tags: v.tags, error_code: v.error_code,
+              auditor: state.name, audit_time: now, updated_at: now
+            };
+            if (v._publish) { patch.status = '已发布'; patch.audit_opinion = null; }
+            try {
+              await DB.updateItem(v._id, patch);
+              updated++;
+              if (patch.status === '已发布' || v._prevStatus === '已发布') touched.push(Object.assign({ id: v._id, status: '已发布' }, patch));
+              await DB.insertAuditLog({ knowledge_id: v._id, auditor: state.name, action: '修改', opinion: '批量导入覆盖' }).catch(() => {});
+            } catch (e) {
+              errors.push(`覆盖「${v.title.slice(0, 30)}」失败：${e.message}`);
+            }
+          }
+          await DB.logOperation(state.name, '批量导入', null, `新增 ${inserted} 条，覆盖 ${updated} 条${errors.length ? `，异常 ${errors.length} 条` : ''}`);
+          toast(`导入完成：新增 ${inserted} 条，覆盖 ${updated} 条${errors.length ? `，${errors.length} 条异常` : ''}`);
           closeModal();
           await refreshPublishedCache().catch(() => {});
-          ensureEmbedding(insertedRows); // 后台静默建向量
+          ensureEmbedding(touched); // 新增 + 被覆盖的条目刷新向量（后台静默）
           onDone && onDone();
         } catch (err) {
           toast('导入失败：' + err.message, true);
           btn.disabled = false;
-          btn.textContent = `确认导入 ${valid.length} 行`;
+          btn.textContent = `重试导入（新增 ${inserts.length} / 覆盖 ${updates.length}）`;
         }
       });
     } catch (e) {

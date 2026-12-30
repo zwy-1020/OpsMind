@@ -114,6 +114,22 @@ const DB = (function () {
       .then((r) => (unwrap(r, '查询标题') || []).map((x) => x.title));
   }
 
+  // 标题 → 条目精简信息映射（导入覆盖用：需 id 与现有向量状态）
+  // 管理员可看全部；若库内有同名多条，保留 updated_at 最新的那条
+  function listTitleMap(limit) {
+    return cloud.database
+      .from('knowledge_items')
+      .select('id,title,status,updated_at')
+      .order('updated_at', { ascending: false })
+      .limit(Math.min(5000, Number(limit) || 5000))
+      .then((r) => {
+        const rows = unwrap(r, '查询标题映射') || [];
+        const map = new Map();
+        for (const x of rows) if (!map.has(x.title)) map.set(x.title, x);
+        return map;
+      });
+  }
+
   // 按 id 批量取整行（导出所选、批量编辑回显用）
   function queryItemsByIds(ids) {
     if (!ids || !ids.length) return Promise.resolve([]);
@@ -400,6 +416,7 @@ const DB = (function () {
     addProductType,
     deleteProductType,
     countByProduct,
+    listTitleMap,
     listPublished,
     listVisible,
     queryItems,
