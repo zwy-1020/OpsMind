@@ -14,6 +14,11 @@ Thumbs.db
 .idea/
 .vscode/
 
+# 环境变量与密钥（含数据库口令、JWT/加密密钥、钉钉 Secret）
+.env
+.env.*.local
+deploy/.env
+
 # 本地临时产物
 _*.html
 _*.png

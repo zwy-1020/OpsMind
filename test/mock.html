@@ -3,15 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <title>OpsMind mock</title>
-  <link rel="stylesheet" href="../css/style.css?v=20261229b" />
+  <link rel="stylesheet" href="../css/style.css?v=20261230b" />
   <script src="../js/vendor/xlsx.full.min.js"></script>
 </head>
 <body>
   <div id="login-view" class="login-wrap">
     <div class="login-card">
       <h1>OpsMind</h1>
-      <button id="btn-workbuddy-login" class="btn btn-primary btn-block" type="button">使用 WorkBuddy 登录</button>
+      <div id="dd-qr" class="dd-qr"></div>
       <p id="login-error" class="login-error hidden"></p>
+      <button id="btn-password-toggle" class="btn btn-ghost btn-block" type="button">使用管理员账号登录</button>
+      <div id="password-form" class="hidden">
+        <input type="text" id="pw-username" /><input type="password" id="pw-password" />
+        <button id="btn-password-login" class="btn btn-primary btn-block" type="button">登录</button>
+      </div>
     </div>
   </div>
   <div id="app-view" class="app hidden">
@@ -29,23 +34,21 @@
   <div id="toast" class="toast hidden"></div>
 
   <script>
-  // ---------- 伪 WorkBuddyCloud：内存表 + PostgREST 风格 Query ----------
+  // ---------- 伪 BFF：拦截 window.fetch，按 /api/* 路径分发（REST 风格） ----------
   (function () {
-    const MKINDS = ['故障案例', '常识知识', '产品漏洞'];
     let ptNextId = 1;
     const TABLE = {
       knowledge_items: [],
-      profiles: [{ owner_id: 'u-admin', name: '管理员', role: 'admin', created_at: new Date().toISOString() }],
       product_types: [
         { id: ptNextId++, name: 'AiSort', sort_order: 1, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() },
         { id: ptNextId++, name: '数审', sort_order: 2, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() },
         { id: ptNextId++, name: '其他', sort_order: 99, is_builtin: true, created_by: 'system', created_at: new Date().toISOString() }
       ],
-      audit_logs: [], operation_logs: []
+      audit_logs: [], operation_logs: [], users: []
     };
     let nextId = 1;
     const base = (now) => ({
-      id: nextId++, owner_id: 'u-admin', title: '', content: '', solution: null, product: '其他', module: null,
+      id: nextId++, owner_id: 1, title: '', content: '', solution: null, product: '其他', module: null,
       category: '其他', environment: null, version: null, tags: [], vector_id: null, similarity_ref: null,
       source: '管理员录入', status: '已发布', reporter: null, report_time: null, auditor: null, audit_time: null,
       audit_opinion: null, cite_count: 0, creator: '管理员', kind: '故障案例', error_code: null,
@@ -63,7 +66,7 @@
     seed('Linux 常用排查命令', 'top/vmstat/iostat/netstat/ss 常用排障命令汇总', '收藏备查', '其他', '基础', null, '常识知识');
     seed('Log4j 远程代码执行漏洞', 'Log4j 2.x JNDI 注入漏洞，可远程执行代码', '升级至 2.17.1 及以上版本', '其他', '安全', 'CVE-2021-44228', '产品漏洞');
 
-    // 确定性伪向量：中文按字符二元组、英文按整词做 hash 分桶 → 1024 维（共享词元越多余弦越高，近似真实 embedding）
+    // 确定性伪向量：中文按字符二元组、英文按整词做 hash 分桶 → 1024 维
     const DIM = 1024;
     function fakeVec(text) {
       const v = new Array(DIM).fill(0);
@@ -81,121 +84,167 @@
       const n = Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1;
       return v.map((x) => x / n);
     }
-    function parseLit(lit) { return String(lit).slice(1, -1).split(',').map(Number); }
     function cos(a, b) { let d = 0; for (let i = 0; i < DIM; i++) d += a[i] * b[i]; return d; }
 
-    class Query {
-      constructor(table) { this.t = table; this._eq = []; this._like = []; this._or = null; this._is = []; this._not = []; this._range = null; this._order = null; this._limit = null; this._op = 'select'; this._payload = null; }
-      select(cols, opts) { this._cols = cols; this._count = opts && opts.count; this._head = opts && opts.head; return this; }
-      insert(p) { this._op = 'insert'; this._payload = p; return this; }
-      update(p) { this._op = 'update'; this._payload = p; return this; }
-      delete() { this._op = 'delete'; return this; }
-      eq(c, v) { this._eq.push([c, v]); return this; }
-      ilike(c, v) { this._like.push([c, String(v).replace(/%/g, '').toLowerCase()]); return this; }
-      neq(c, v) { this._eq.push([c, { neq: v }]); return this; }
-      is(c, v) { this._is.push([c, v]); return this; }
-      not(c, op, v) { if (op === 'is') this._is.push([c, { not: v }]); return this; }
-      or(cond) { this._or = cond; return this; }
-      order(c, o) { (this._order = this._order || []).push([c, o && o.ascending]); return this; }
-      range(a, b) { this._range = [a, b]; return this; }
-      limit(n) { this._limit = n; return this; }
-      maybeSingle() { this._single = 'maybe'; return this; }
-      single() { this._single = 'yes'; return this; }
-      _match(r) {
-        for (const [c, v] of this._eq) { if (v && typeof v === 'object' && 'neq' in v) { if (r[c] === v.neq) return false; } else if (r[c] !== v) return false; }
-        for (const [c, v] of this._like) { if (!String(r[c] == null ? '' : r[c]).toLowerCase().includes(v)) return false; }
-        for (const [c, v] of this._is) { if (v && typeof v === 'object' && 'not' in v) { if (r[c] === v.not) return false; } else if (v === null ? r[c] != null : r[c] !== v) return false; }
-        if (this._or) {
-          const conds = this._or.split(',').map((s) => s.trim());
-          const ok = conds.some((cd) => {
-            if (/^[\w.]+\.is\.null$/.test(cd)) return r[cd.split('.')[0]] == null;
-            const m = cd.match(/^([\w.]+)\.(eq|neq)\.(.+)$/);
-            if (!m) return false;
-            return m[2] === 'eq' ? r[m[1]] === decodeURIComponent(m[3]) : r[m[1]] !== decodeURIComponent(m[3]);
-          });
-          if (!ok) return false;
-        }
-        return true;
-      }
-      _run() {
-        const rows = TABLE[this.t];
-        if (this._op === 'insert') {
-          const arr = Array.isArray(this._payload) ? this._payload : [this._payload];
-          const ins = arr.map((p) => Object.assign(base(new Date().toISOString()), p));
-          TABLE[this.t].push(...ins);
-          return { data: ins.map((r) => this._project(r)), error: null, count: null };
-        }
-        let hit = rows.filter((r) => this._match(r));
-        if (this._op === 'update') {
-          hit.forEach((r) => Object.assign(r, this._payload));
-          return { data: hit.map((r) => this._project(r)), error: null, count: null };
-        }
-        if (this._op === 'delete') { TABLE[this.t] = rows.filter((r) => !hit.includes(r)); return { data: hit.map((r) => ({ id: r.id })), error: null, count: null }; }
-        if (this._order) hit.sort((a, b) => { for (const [c, asc] of this._order) { const x = a[c], y = b[c]; const d = (x > y) - (x < y); if (d) return asc ? d : -d; } return 0; });
+    const SETTINGS = { llm: { baseUrl: 'https://mock/v1', model: 'mock-chat', hasKey: true, mask: 'moc****hat' }, embedding: null };
+    const ME = { user: { id: 1, name: '管理员', role: 'admin', avatarUrl: null, username: 'admin' }, csrfToken: 'mock' };
+    window.__MOCK_TABLE = TABLE;
+    window.__MOCK_SETTINGS = SETTINGS;
+    window.__MOCK_ME = ME;
+    window.__MOCK_ROLE = 'admin';
+    window.fetchCalls = [];
+    window.apiCalls = [];
+
+    const COLS = ['id', 'owner_id', 'title', 'content', 'product', 'module', 'category', 'solution', 'environment', 'version', 'tags', 'vector_id', 'similarity_ref', 'source', 'status', 'reporter', 'report_time', 'auditor', 'audit_time', 'audit_opinion', 'cite_count', 'creator', 'kind', 'error_code', 'created_at', 'updated_at', 'embedding_model', 'embedding_at'];
+    function proj(r) { const o = {}; for (const c of COLS) o[c] = r[c]; return o; }
+
+    function json(status, body) {
+      return Promise.resolve({ ok: status >= 200 && status < 300, status, text: () => Promise.resolve(JSON.stringify(body)), json: () => Promise.resolve(body) });
+    }
+    const ok = (data) => json(200, { ok: true, data });
+    const fail = (status, code, message) => json(status, { ok: false, code, message });
+
+    function bodyOf(opts) { try { return opts && opts.body ? JSON.parse(opts.body) : {}; } catch (e) { return {}; } }
+
+    async function handle(method, path, opts) {
+      const url = new URL(path, 'http://mock');
+      const p = url.pathname.replace(/^\/api/, '');
+      const q = Object.fromEntries(url.searchParams.entries());
+      const body = bodyOf(opts);
+      window.apiCalls.push({ method, path: p, q, body });
+
+      // ---- auth ----
+      if (p === '/auth/dingtalk/config') return ok({ enabled: false });
+      if (p === '/auth/login') return ok(ME);
+      if (p === '/auth/me') return ok(ME);
+      if (p === '/auth/logout') return ok(null);
+
+      // ---- knowledge ----
+      if (p === '/knowledge' && method === 'GET') {
+        let hit = TABLE.knowledge_items.slice();
+        if (q.status) hit = hit.filter((r) => r.status === q.status);
+        if (q.kind) hit = hit.filter((r) => r.kind === q.kind);
+        if (q.category) hit = hit.filter((r) => r.category === q.category);
+        if (q.source) hit = hit.filter((r) => r.source === q.source);
+        if (q.product) hit = hit.filter((r) => String(r.product).toLowerCase().includes(String(q.product).toLowerCase()));
+        if (q.q) { const kw = q.q.toLowerCase(); hit = hit.filter((r) => [r.title, r.content, r.error_code, (r.tags || []).join(','), r.solution].some((x) => String(x || '').toLowerCase().includes(kw))); }
+        if (q.ids) { const ids = q.ids.split(',').map(Number); hit = hit.filter((r) => ids.includes(r.id)); }
+        if (q.mode === 'published') hit = hit.filter((r) => r.status === '已发布');
+        hit.sort((a, b) => (q.mode === 'published') ? (b.cite_count - a.cite_count || String(b.updated_at).localeCompare(String(a.updated_at))) : (String(b.updated_at).localeCompare(String(a.updated_at)) || b.id - a.id));
+        const limit = Number(q.limit) || 300;
+        if (q.mode === 'titles') return ok(hit.slice(0, limit).map((r) => r.title));
+        if (q.mode === 'titleMap') { const m = {}; for (const r of hit.slice(0, limit)) if (!m[r.title]) m[r.title] = { id: r.id, title: r.title, status: r.status, updated_at: r.updated_at }; return ok(m); }
+        if (q.mode === 'tags') return ok(hit.map((r) => ({ id: r.id, tags: r.tags })));
         const total = hit.length;
-        if (this._range) hit = hit.slice(this._range[0], this._range[1] + 1);
-        if (this._limit != null) hit = hit.slice(0, this._limit);
-        if (this._head) return { data: null, error: null, count: total };
-        let data = hit.map((r) => this._project(r));
-        if (this._single) data = data[0] || null;
-        return { data, error: null, count: this._count ? total : null };
+        const page = Number(q.page) || 1, size = Number(q.pageSize) || 100;
+        const rows = (q.mode === 'list' || q.mode === 'published') ? hit.slice(0, limit) : hit.slice((page - 1) * size, page * size);
+        return ok(q.mode ? rows.map(proj) : { rows: rows.map(proj), total, page, pageSize: size });
       }
-      _project(r) {
-        if (!this._cols || this._cols === '*') return Object.assign({}, r);
-        const o = {}; this._cols.split(',').map((s) => s.trim()).forEach((c) => { o[c] = r[c]; }); return o;
+      if (p === '/knowledge' && method === 'POST') {
+        const rows = Array.isArray(body.rows) ? body.rows : [body];
+        const ins = rows.map((r) => Object.assign(base(new Date().toISOString()), { owner_id: 1, creator: '管理员' }, r, { id: nextId++ }));
+        TABLE.knowledge_items.push(...ins);
+        return ok(rows.length === 1 && !body.rows ? proj(ins[0]) : ins.map(proj));
       }
-      then(fn, fn2) { return Promise.resolve().then(() => this._run()).then(fn, fn2); }
-      catch(fn) { return this.then(null, fn); }
+      if (p === '/knowledge/batch' && method === 'POST') {
+        if (body.action === 'clear-embedding') { TABLE.knowledge_items.forEach((r) => { r.embedding = null; r.embedding_model = null; r.embedding_at = null; }); return ok(TABLE.knowledge_items.map((r) => ({ id: r.id }))); }
+        const ids = (body.ids || []).map(Number);
+        if (body.action === 'delete') { TABLE.knowledge_items = TABLE.knowledge_items.filter((r) => !ids.includes(r.id)); return ok(ids.map((id) => ({ id }))); }
+        if (body.action === 'update') {
+          const hit = TABLE.knowledge_items.filter((r) => ids.includes(r.id));
+          hit.forEach((r) => Object.assign(r, body.patch || {}));
+          return ok(hit.map(proj));
+        }
+        return fail(400, 'VALIDATION', 'bad action');
+      }
+      let m = p.match(/^\/knowledge\/(\d+)$/);
+      if (m && method === 'GET') { const r = TABLE.knowledge_items.find((x) => x.id === Number(m[1])); return r ? ok(proj(r)) : fail(404, 'NOT_FOUND', '条目不存在'); }
+      if (m && method === 'PUT') { const r = TABLE.knowledge_items.find((x) => x.id === Number(m[1])); if (!r) return fail(404, 'NOT_FOUND', '条目不存在'); Object.assign(r, body, { updated_at: new Date().toISOString() }); return ok(proj(r)); }
+      if (m && method === 'DELETE') { const r = TABLE.knowledge_items.find((x) => x.id === Number(m[1])); if (!r) return fail(404, 'NOT_FOUND', '条目不存在'); TABLE.knowledge_items = TABLE.knowledge_items.filter((x) => x !== r); return ok([{ id: r.id }]); }
+      m = p.match(/^\/knowledge\/(\d+)\/cite$/);
+      if (m && method === 'POST') { const r = TABLE.knowledge_items.find((x) => x.id === Number(m[1])); if (r) r.cite_count++; return ok(null); }
+      m = p.match(/^\/knowledge\/(\d+)\/audit-logs$/);
+      if (m && method === 'GET') return ok(TABLE.audit_logs.filter((x) => x.knowledge_id === Number(m[1])).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))));
+      if (p === '/knowledge/audit-logs' && method === 'POST') { const row = Object.assign({ id: TABLE.audit_logs.length + 1, owner_id: 1, created_at: new Date().toISOString() }, body); TABLE.audit_logs.push(row); return ok(row); }
+
+      // ---- reports ----
+      if (p === '/reports' && method === 'POST') { const row = Object.assign(base(new Date().toISOString()), body, { id: nextId++, owner_id: 1, status: '待审核', source: '用户上报' }); TABLE.knowledge_items.push(row); return ok(proj(row)); }
+      if (p === '/reports' && method === 'GET') {
+        let hit = TABLE.knowledge_items.slice();
+        if (q.mine === '1') hit = hit.filter((r) => r.owner_id === 1);
+        if (q.status) hit = hit.filter((r) => r.status === q.status);
+        hit.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+        return ok(hit.slice(0, Number(q.limit) || 300).map(proj));
+      }
+
+      // ---- product types ----
+      if (p === '/product-types' && method === 'GET') return ok(TABLE.product_types.slice().sort((a, b) => a.sort_order - b.sort_order || a.id - b.id));
+      if (p === '/product-types/count') return ok(TABLE.knowledge_items.filter((r) => r.product === q.name).length);
+      if (p === '/product-types' && method === 'POST') { const max = Math.max(0, ...TABLE.product_types.map((x) => x.sort_order)); const row = { id: ptNextId++, name: body.name, sort_order: max + 1, is_builtin: false, created_by: '管理员', created_at: new Date().toISOString() }; TABLE.product_types.push(row); return ok(row); }
+      m = p.match(/^\/product-types\/(\d+)$/);
+      if (m && method === 'DELETE') { const r = TABLE.product_types.find((x) => x.id === Number(m[1])); if (!r) return fail(404, 'NOT_FOUND', '类型不存在'); if (r.is_builtin) return fail(400, 'BUILTIN', '内置类型不可删除'); TABLE.product_types = TABLE.product_types.filter((x) => x !== r); return ok([r]); }
+
+      // ---- vectors ----
+      if (p === '/vectors/search') {
+        const qv = body.queryVec;
+        const hit = TABLE.knowledge_items.filter((r) => r.embedding && r.status === '已发布')
+          .map((r) => { const s = cos(qv, parseLit(r.embedding)); return { id: r.id, title: r.title, similarity: s }; })
+          .filter((r) => r.similarity >= (body.minSim || 0.3)).sort((a, b) => b.similarity - a.similarity).slice(0, body.topK || 50);
+        window.lastRpc = { fn: 'kb_vector_search', args: { match_count: body.topK, min_sim: body.minSim }, hits: hit.length };
+        return ok(hit);
+      }
+      function parseLit(lit) { return Array.isArray(lit) ? lit : String(lit).slice(1, -1).split(',').map(Number); }
+      if (p === '/vectors/stats') { const pub = TABLE.knowledge_items.filter((r) => r.status === '已发布'); return ok({ published: pub.length, embedded: pub.filter((r) => r.embedding).length }); }
+      if (p === '/vectors/embed-query' || p === '/vectors/embed') {
+        if (!SETTINGS.embedding || !SETTINGS.embedding.hasKey) return fail(400, 'EMBEDDING_NOT_CONFIGURED', 'Embedding 未配置');
+        const texts = p === '/vectors/embed' ? body.texts : [body.text];
+        window.fetchCalls.push({ url: p, n: texts.length });
+        // 与真实后端契约一致：/embed 返回 vectors[]，/embed-query 返回单个向量
+        return ok(p === '/vectors/embed' ? texts.map((t) => fakeVec(t)) : fakeVec(texts[0]));
+      }
+      if (p === '/vectors/missing') {
+        let hit = TABLE.knowledge_items.filter((r) => r.status === '已发布' && (!r.embedding || (q.model && r.embedding_model !== q.model)));
+        hit.sort((a, b) => b.cite_count - a.cite_count);
+        return ok(hit.slice(0, Number(q.limit) || 100).map((r) => ({ id: r.id, title: r.title, content: r.content, solution: r.solution, product: r.product, module: r.module, error_code: r.error_code, tags: r.tags, kind: r.kind, embedding_model: r.embedding_model })));
+      }
+      m = p.match(/^\/vectors\/item\/(\d+)$/);
+      if (m && method === 'PUT') { const r = TABLE.knowledge_items.find((x) => x.id === Number(m[1])); if (!r) return fail(404, 'NOT_FOUND', '条目不存在'); r.embedding = body.vector; r.embedding_model = body.model; r.embedding_at = new Date().toISOString(); return ok({ id: r.id, embedding_model: r.embedding_model }); }
+
+      // ---- llm ----
+      if (p === '/llm/models') return ok([{ id: 'mock-chat', name: 'mock-chat', enabled: true }]);
+      if (p === '/llm/chat') return fail(502, 'LLM_UPSTREAM', 'mock llm disabled');
+
+      // ---- settings ----
+      m = p.match(/^\/settings\/(llm|embedding)(\/test)?$/);
+      if (m && !m[2] && method === 'GET') return ok(SETTINGS[m[1]]);
+      if (m && !m[2] && method === 'PUT') {
+        if (body.clear) { SETTINGS[m[1]] = null; return ok(null); }
+        SETTINGS[m[1]] = Object.assign({}, SETTINGS[m[1]] || {}, body, { hasKey: !!(body.apiKey || (SETTINGS[m[1]] && SETTINGS[m[1]].hasKey)), apiKey: undefined, mask: 'moc****hat' });
+        return ok(SETTINGS[m[1]]);
+      }
+      if (m && m[2] && method === 'POST') { window.fetchCalls.push({ url: p, n: 1 }); return ok({ ok: true, dim: DIM, latencyMs: 12, model: body.model }); }
+
+      // ---- users / logs ----
+      if (p === '/users' && method === 'GET') return ok([{ id: 1, name: '管理员', role: 'admin', status: 'active', created_at: new Date().toISOString() }]);
+      if (p === '/logs' && method === 'GET') return ok(TABLE.operation_logs.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, Number(q.limit) || 200));
+      if (p === '/logs' && method === 'POST') { const row = Object.assign({ id: TABLE.operation_logs.length + 1, owner_id: 1, created_at: new Date().toISOString() }, body); TABLE.operation_logs.push(row); return ok(row); }
+
+      return fail(404, 'NOT_FOUND', 'mock: no route ' + method + ' ' + p);
     }
 
-    window.fetchCalls = [];
     const realFetch = window.fetch;
-    window.fetch = function (url, opts) {
-      if (!/\/embeddings(\?|$)/.test(String(url))) return realFetch.apply(this, arguments);
-      window.fetchCalls.push({ url: String(url), n: JSON.parse(opts.body).input.length });
-      const input = JSON.parse(opts.body).input;
-      const data = input.map((t, i) => ({ index: i, embedding: fakeVec(t) }));
-      return Promise.resolve({ ok: true, json: () => Promise.resolve({ data }) });
+    window.fetch = function (input, opts) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (!/\/api\//.test(url)) return realFetch.apply(this, arguments);
+      const method = ((opts && opts.method) || (typeof input === 'object' && input.method) || 'GET').toUpperCase();
+      return handle(method, url, opts || {});
     };
-
-    window.WorkBuddyCloud = {
-      createWorkBuddyCloud() {
-        return {
-          auth: {
-            getSession: async () => ({ data: { user: { id: 'u-admin', name: '管理员' } }, error: null }),
-            onAuthStateChange() {}, signOut: async () => ({}), handleWorkBuddyCallback: async () => ({ data: null })
-          },
-          database: {
-            from: (t) => new Query(t),
-            rpc: async (fn, args) => {
-              if (fn !== 'kb_vector_search') return { data: null, error: { message: 'unknown rpc ' + fn } };
-              const q = parseLit(args.query_vec);
-              const hit = TABLE.knowledge_items
-                .filter((r) => r.embedding && r.status === '已发布')
-                .map((r) => { const s = cos(q, parseLit(r.embedding)); return { id: r.id, title: r.title, similarity: s }; })
-                .filter((r) => r.similarity >= args.min_sim)
-                .sort((a, b) => b.similarity - a.similarity)
-                .slice(0, args.match_count);
-              window.lastRpc = { fn, args: { match_count: args.match_count, min_sim: args.min_sim }, hits: hit.length };
-              return { data: hit, error: null };
-            }
-          },
-          llm: {
-            createChatCompletionsAPI: () => ({
-              listModels: async () => ({ data: { data: [{ id: 'mock-chat' }] }, error: null }),
-              create: () => ({ chatCompletions: async () => ({ error: { message: 'mock llm disabled' } }) })
-            })
-          }
-        };
-      }
-    };
-    window.__MOCK_TABLE = TABLE;
-    window.__MOCK_ROLE = 'admin';
+    // SSE：mock 下 /api/llm/chat 返回 JSON 错误（上面已处理）
   })();
   </script>
-  <script>window.PUBLIC_CONFIG = { endpoint: '', oauthRelayBaseUrl: '', publishableKey: '' };</script>
+  <script>window.PUBLIC_CONFIG = { API_BASE: '' };</script>
   <script src="../js/config.js"></script>
-  <script src="../js/cloud.js"></script>
+  <script src="../js/api-client.js"></script>
   <script src="../js/similarity.js"></script>
   <script src="../js/embedding.js"></script>
   <script src="../js/api.js"></script>

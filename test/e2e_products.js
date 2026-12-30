@@ -131,7 +131,7 @@
     check('6.2 allowBlank 生成空项', /<option value="" selected>全部<\/option>/.test(w.productSelect('x', '', { allowBlank: true, blankText: '全部' })));
 
     // ===== 7. 普通用户：无产品类型导航 =====
-    T().profiles[0].role = 'user';
+    if (T().profiles) T().profiles[0].role = 'user';
     return results.join('\n');
   } catch (e) {
     results.push('ERROR ' + (e && e.stack || e));

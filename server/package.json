@@ -1,0 +1,26 @@
+{
+  "name": "opsmind-server",
+  "version": "1.0.0",
+  "description": "OpsMind 运维知识库 BFF（Express + PostgreSQL + 钉钉扫码登录）",
+  "main": "index.js",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "test": "node --test test/*.test.js && node test/smoke.cjs",
+    "test:unit": "node --test test/*.test.js",
+    "test:smoke": "node test/smoke.cjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "compression": "^1.7.4",
+    "cookie-parser": "^1.4.6",
+    "express": "^4.19.2",
+    "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.12.0"
+  }
+}

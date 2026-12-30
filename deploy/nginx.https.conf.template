@@ -1,0 +1,66 @@
+# OpsMind 反向代理模板 —— HTTPS（生产推荐）
+# 由 nginx 官方镜像在启动时 envsubst 渲染；变量：SERVER_NAME
+# 关键点：/api/llm/chat 是 SSE 流，必须关闭缓冲并放宽超时，否则首包会被 nginx 攒住
+
+upstream opsmind_app {
+    server app:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name ${SERVER_NAME};
+    server_tokens off;
+
+    # ACME 挑战目录保留给 certbot；其余一律跳转 HTTPS
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${SERVER_NAME};
+    server_tokens off;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    client_max_body_size 20m;      # 批量导入 / 向量构建请求体
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1k;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection        "";
+
+    # ---- API（含 SSE）----
+    location /api/ {
+        proxy_pass http://opsmind_app;
+        proxy_buffering off;           # SSE：不缓冲
+        proxy_cache off;
+        proxy_read_timeout 300s;       # 慢模型 + 看门狗上限
+        proxy_send_timeout 300s;
+        chunked_transfer_encoding on;
+    }
+
+    # ---- 静态资源：应用自身设置了 Cache-Control，这里只透传 ----
+    location / {
+        proxy_pass http://opsmind_app;
+        proxy_read_timeout 60s;
+    }
+}

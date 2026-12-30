@@ -1,5 +1,5 @@
+// 前端公开配置（无任何密钥）
+// API_BASE 为空表示同源（由 Nginx / BFF 静态托管）；前后端分离部署时填后端地址
 window.PUBLIC_CONFIG = {
-  endpoint: 'https://ops-knowledge-base-45712.app.workbuddy.host',
-  oauthRelayBaseUrl: 'https://www.workbuddy.cn/v2/as/genie-baas/oauth',
-  publishableKey: 'wbpk_WADvZgjX7GZZiGSWqFgJbv_rHCdBK0HBz32GR6882BHmJaY9tbDOYSb'
+  API_BASE: ''
 };

@@ -1,0 +1,21 @@
+# 构建上下文瘦身：只送 Dockerfile 需要的内容进 daemon
+.git
+.workbuddy
+.genie
+*.genie
+node_modules
+**/node_modules
+server/test
+test
+_*.html
+_*.png
+*.zip
+.env
+.env.*
+deploy
+docs/*.md
+!docs/部署手册.md
+.idea
+.vscode
+.DS_Store
+Thumbs.db

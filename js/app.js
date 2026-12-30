@@ -140,62 +140,147 @@ window.App = {
   }
 };
 
-/* ---------- 认证 ---------- */
+/* ---------- 认证（自部署版：钉钉扫码 / 管理员账号密码） ---------- */
 function showLogin() {
   $('#login-view').classList.remove('hidden');
   $('#app-view').classList.add('hidden');
+  initLoginView();
 }
 function showLoginError(msg) {
-  showLogin();
+  $('#login-view').classList.remove('hidden');
+  $('#app-view').classList.add('hidden');
   const el = $('#login-error');
   el.textContent = msg;
   el.classList.remove('hidden');
 }
 function clearAuthParams(urlObj) {
-  for (const k of ['code', 'state', 'provider']) urlObj.searchParams.delete(k);
+  for (const k of ['code', 'authCode', 'state', 'provider', 'error']) urlObj.searchParams.delete(k);
   history.replaceState(null, '', `${urlObj.pathname}${urlObj.search}${urlObj.hash}`);
 }
-async function enterApp() {
-  const { data: session } = await cloud.auth.getSession();
-  if (!session || !session.user) { showLogin(); return; }
-  state.session = session;
-  state.uid = session.user.id || null;
-  state.name = session.user.name || session.user.email || '运维用户';
+
+// 登录页初始化：拉取钉钉配置 → 内嵌二维码；未配置钉钉则只显示账号密码
+let loginViewInit = false;
+async function initLoginView() {
+  if (loginViewInit) return;
+  loginViewInit = true;
+  const btnPw = $('#btn-password-toggle');
+  const formPw = $('#password-form');
+  if (btnPw && formPw) {
+    btnPw.addEventListener('click', () => { formPw.classList.toggle('hidden'); });
+  }
   try {
-    await DB.registerProfile(state.name);
-  } catch (e) { /* 已登记过则忽略 */ }
-  let profile = null;
-  if (state.uid) profile = await DB.getMyProfile(state.uid).catch(() => null);
-  state.role = (profile && profile.role) === 'admin' ? 'admin' : 'user';
-  DB.logOperation(state.name, '登录', null, 'role=' + state.role);
+    const cfg = await window.API.get('/api/auth/dingtalk/config');
+    if (!cfg || !cfg.enabled) {
+      const box = $('#dd-qr');
+      if (box) box.innerHTML = '<div class="login-note" style="margin:0;">钉钉登录未配置，请使用管理员账号登录。</div>';
+      if (formPw) formPw.classList.remove('hidden');
+      return;
+    }
+    // 动态加载钉钉扫码 JS SDK（仅登录页需要）
+    await new Promise((resolve, reject) => {
+      if (window.DTFrameLogin) return resolve();
+      const s = document.createElement('script');
+      s.src = 'https://g.alicdn.com/dingding/h5-dingtalk-login/0.21.0/ddlogin.js';
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('钉钉登录组件加载失败'));
+      document.head.appendChild(s);
+    });
+    const scope = cfg.corpId ? 'openid corpid' : 'openid';
+    const loginParams = {
+      redirect_uri: encodeURIComponent(cfg.redirectUri),
+      client_id: cfg.clientId,
+      scope,
+      response_type: 'code',
+      prompt: 'consent',
+      state: cfg.state
+    };
+    if (cfg.corpId) { loginParams.corpId = cfg.corpId; loginParams.org_type = 'management'; }
+    window.DTFrameLogin(
+      { id: 'dd-qr', width: 300, height: 300 },
+      loginParams,
+      async (result) => {
+        // 扫码成功：拿到 authCode，交给 BFF 换会话（无需跳转）
+        try {
+          const r = await window.API.post('/api/auth/dingtalk/login', { authCode: result.authCode, state: result.state || cfg.state });
+          window.API.refreshCsrf();
+          await enterApp(r.user);
+        } catch (e) {
+          showLoginError(e.message || '钉钉登录失败');
+          loginViewInit = false;
+        }
+      },
+      (errMsg) => {
+        showLoginError('钉钉登录失败：' + errMsg);
+      }
+    );
+  } catch (e) {
+    const box = $('#dd-qr');
+    if (box) box.innerHTML = '<div class="login-note" style="margin:0;">钉钉登录组件不可用，请使用管理员账号登录。</div>';
+    if (formPw) formPw.classList.remove('hidden');
+  }
+}
+
+// 账号密码登录（管理员兜底）
+async function passwordLogin(username, password) {
+  try {
+    const r = await window.API.post('/api/auth/login', { username, password });
+    window.API.refreshCsrf();
+    await enterApp(r.user);
+  } catch (e) {
+    showLoginError(e.message || '登录失败');
+  }
+}
+
+async function enterApp(userFromLogin) {
+  let me = null;
+  if (userFromLogin) {
+    me = { user: userFromLogin };
+  } else {
+    try {
+      me = await DB.me();
+    } catch (e) {
+      showLogin();
+      return;
+    }
+  }
+  if (!me || !me.user) { showLogin(); return; }
+  state.session = me.user;
+  state.uid = me.user.id || null;
+  state.name = me.user.name || '运维用户';
+  state.role = me.user.role === 'admin' ? 'admin' : 'user';
+  DB.logOperation(state.name, '登录', null, 'role=' + state.role).catch(() => {});
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   $('#user-chip').innerHTML = `<b>${esc(state.name)}</b><br>${state.role === 'admin' ? '管理运维人员' : '使用人员'}`;
   renderNav();
   await Promise.all([refreshPublishedCache().catch(() => {}), loadProductTypes().catch(() => {})]);
-  if (!location.hash || location.hash === '#/') location.hash = '#/ask';
+  if (window.EMBEDDING && window.EMBEDDING.loadRemote) window.EMBEDDING.loadRemote().catch(() => {});
+  if (!location.hash || location.hash === '#/' || location.hash === '#/ask') location.hash = '#/ask';
   route();
 }
 
-$('#btn-workbuddy-login').addEventListener('click', async () => {
-  const btn = $('#btn-workbuddy-login');
+$('#btn-password-login').addEventListener('click', async () => {
+  const u = $('#pw-username').value.trim();
+  const p = $('#pw-password').value;
+  if (!u || !p) { showLoginError('请输入账号与密码'); return; }
+  const btn = $('#btn-password-login');
   btn.disabled = true;
-  try {
-    const { data, error } = await cloud.auth.signInWithOAuth({
-      provider: 'workbuddy',
-      redirectTo: location.origin + '/'
-    });
-    if (error) { showLoginError(error.message); return; }
-    location.assign(data.url);
-  } catch (e) {
-    showLoginError(e.message || '登录失败，请重试');
-  } finally {
-    btn.disabled = false;
-  }
+  await passwordLogin(u, p);
+  btn.disabled = false;
 });
+$('#pw-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btn-password-login').click(); });
 $('#btn-logout').addEventListener('click', async () => {
-  await cloud.auth.signOut();
+  try { await window.API.post('/api/auth/logout', {}); } catch (e) { /* ignore */ }
   state.session = null; state.uid = null; state.name = null; state.role = 'user';
+  loginViewInit = false;
+  showLogin();
+});
+
+// 会话过期：任何 API 返回 401 时回到登录页
+window.addEventListener('opsmind:unauthorized', () => {
+  if (!state.session) return;
+  state.session = null; state.uid = null; state.name = null; state.role = 'user';
+  loginViewInit = false;
   showLogin();
 });
 
@@ -1190,9 +1275,9 @@ function importModal(onDone) {
             const rows = inserts.slice(i, i + CHUNK).map((v) => {
               const o = Object.assign({}, v); delete o._rowNo; return o;
             });
-            const res = await cloud.database.from('knowledge_items').insert(rows).select('id');
+            const res = await DB.insertMany(rows);
             inserted += rows.length;
-            (Array.isArray(res && res.data) ? res.data : []).forEach((r, idx) => touched.push(Object.assign({ id: r.id, status: '已发布' }, rows[idx])));
+            (Array.isArray(res) ? res : []).forEach((r, idx) => touched.push(Object.assign({ id: r.id, status: '已发布' }, rows[idx])));
           }
           // ② 覆盖：逐条按 id 更新（仅 Excel 字段 + 审核人/更新时间）
           const now = new Date().toISOString();
@@ -1980,14 +2065,14 @@ async function renderVectors(view) {
       <div class="form-row">
         <div><label>服务商预设</label>
           <select id="vec-preset">${presetKeys.map((k) => `<option value="${k}" ${cfg.preset === k ? 'selected' : ''}>${esc(E.PRESETS[k].label)}</option>`).join('')}</select></div>
-        <div><label>API Key</label><input type="password" id="vec-key" value="${esc(cfg.apiKey || '')}" placeholder="填写后保存在本机浏览器，不会上传" autocomplete="off" /></div>
+        <div><label>API Key ${cfg.mask ? '（已保存：' + esc(cfg.mask) + '）' : ''}</label><input type="password" id="vec-key" value="" placeholder="${cfg.hasKey ? '留空则沿用已保存的 Key' : '保存在服务端（加密），浏览器不可见'}" autocomplete="off" /></div>
       </div>
       <div class="form-row">
         <div><label>接口地址（OpenAI 兼容 /v1）</label><input type="text" id="vec-url" value="${esc(cfg.baseUrl || '')}" placeholder="https://open.bigmodel.cn/api/paas/v4" /></div>
         <div><label>模型名</label><input type="text" id="vec-model" value="${esc(cfg.model || '')}" placeholder="embedding-3" /></div>
       </div>
       <div class="hint-strip info" style="margin:10px 0;">
-        <b>安全提示：</b>Key 仅保存在<b>当前浏览器</b>（localStorage），不会写入数据库或代码；但向量补建与问答检索均由浏览器直接调用该接口，请使用有额度上限的 Key。向量维度固定为 <b>${E.VECTOR_DIM}</b>，更换模型后需重新补建。
+        <b>安全提示：</b>Key 以 AES-256-GCM 加密保存在<b>服务端</b>，浏览器不可见；向量补建与问答检索均由服务端调用该接口。向量维度固定为 <b>${E.VECTOR_DIM}</b>，更换模型后需重新补建。
       </div>
       <div class="modal-actions" style="justify-content:flex-start;">
         <button class="btn" id="vec-test" type="button">测试连通</button>
@@ -2054,13 +2139,20 @@ async function renderVectors(view) {
 
   $('#vec-save').addEventListener('click', async () => {
     const f = readForm();
-    if (!f.baseUrl || !f.model || !f.apiKey) { toast('请完整填写接口地址、模型名与 API Key', true); return; }
+    if (!f.baseUrl || !f.model) { toast('请完整填写接口地址与模型名', true); return; }
+    if (!f.apiKey && !E.isConfigured()) { toast('首次配置请填写 API Key', true); return; }
     const prev = E.getConfig();
-    E.setConfig(f);
+    try {
+      await E.setConfig(f);
+    } catch (e) {
+      toast('保存失败：' + (e.message || e), true);
+      return;
+    }
     toast('配置已保存');
     if (!prev || prev.model !== f.model) state.scoreCache = new Map();
     await loadStats();
     await DB.logOperation(state.name, '向量索引配置', null, `${f.preset}/${f.model}`).catch(() => {});
+    renderVectors(view);
   });
 
   $('#vec-clear').addEventListener('click', () => {
@@ -2071,8 +2163,8 @@ async function renderVectors(view) {
         <button class="btn" type="button" onclick="closeModal()">取消</button>
         <button class="btn btn-primary" id="vec-clear-ok" type="button">确认清除</button>
       </div>`);
-    $('#vec-clear-ok').addEventListener('click', () => {
-      E.clearConfig();
+    $('#vec-clear-ok').addEventListener('click', async () => {
+      await E.clearConfig();
       closeModal();
       toast('已清除配置');
       DB.logOperation(state.name, '清除向量索引配置', null, '').catch(() => {});
@@ -2095,7 +2187,7 @@ async function renderVectors(view) {
       // 全量重建：先把已发布条目的向量清空（管理员），再走补建流程
       if (rebuild) {
         prog.textContent = '正在清除旧向量…';
-        await cloud.database.from('knowledge_items').update({ embedding: null, embedding_model: null, embedding_at: null }).eq('status', '已发布').not('embedding', 'is', null);
+        await DB.clearEmbeddings();
       }
       while (true) {
         batch++;
@@ -2250,42 +2342,42 @@ async function renderLogs(view) {
   }
 }
 
-/* ---------- 启动：回调优先于路由守卫 ---------- */
+/* ---------- 启动：钉钉跳转回调优先于会话检查 ---------- */
 (async function init() {
-  if (typeof WorkBuddyCloud === 'undefined') {
-    showLoginError('初始化失败：云服务 SDK 未加载，请刷新页面重试。');
+  if (!window.API) {
+    showLoginError('初始化失败：API 客户端未加载，请刷新页面重试。');
     return;
   }
   try {
-    const url = new URL(location.href);
-    if (url.searchParams.has('code') || url.searchParams.has('error')) {
-      const provider = url.searchParams.get('provider');
-      if (provider !== 'workbuddy') {
-        showLoginError('授权回调缺少有效的登录方式，请重新登录。');
-        return;
+    // 跳转式回调：/auth/dingtalk/callback 把参数放到 sessionStorage 后回到 #/
+    let cb = null;
+    try { cb = JSON.parse(sessionStorage.getItem('opsmind_dd_cb') || 'null'); sessionStorage.removeItem('opsmind_dd_cb'); } catch (e) { cb = null; }
+    if (cb) {
+      if (cb.error) { showLoginError('钉钉授权失败：' + cb.error); return; }
+      if (cb.authCode) {
+        // 跳转回调时 state 在 Cookie 中；由 BFF 比对
+        try {
+          const r = await window.API.post('/api/auth/dingtalk/login', { authCode: cb.authCode, state: cb.state || readCookie('opsmind_dd_state') });
+          window.API.refreshCsrf();
+          await enterApp(r.user);
+          return;
+        } catch (e) {
+          showLoginError(e.message || '钉钉登录失败，请重试');
+          return;
+        }
       }
-      const { data: session, error } = await cloud.auth.handleWorkBuddyCallback();
-      if (error) { showLoginError(error.message); return; }
-      if (session) {
-        clearAuthParams(url);
-        await enterApp();
-        return;
-      }
-      // 空 result：非本 provider 回调，按普通访问继续
     }
-    const { data: session, error } = await cloud.auth.getSession();
-    if (error || !session) { showLogin(); return; }
+    const url = new URL(location.href);
+    if (url.searchParams.has('authCode') || url.searchParams.has('error')) {
+      clearAuthParams(url);
+    }
     await enterApp();
   } catch (e) {
     showLoginError('初始化失败：' + (e.message || e) + '，请刷新重试');
   }
 })();
 
-if (typeof cloud !== 'undefined' && cloud.auth && cloud.auth.onAuthStateChange) {
-  cloud.auth.onAuthStateChange((event) => {
-    if (event === 'SIGNED_OUT') {
-      state.session = null;
-      showLogin();
-    }
-  });
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+  return m ? decodeURIComponent(m[1]) : '';
 }

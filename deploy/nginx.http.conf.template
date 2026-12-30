@@ -1,0 +1,45 @@
+# OpsMind 反向代理模板 —— 纯 HTTP（内网 / 已有上游负载均衡终止 TLS 的场景）
+# 由 nginx 官方镜像在启动时 envsubst 渲染；变量：SERVER_NAME
+# 关键点：/api/llm/chat 是 SSE 流，必须关闭缓冲并放宽超时，否则首包会被 nginx 攒住
+
+upstream opsmind_app {
+    server app:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name ${SERVER_NAME};
+    server_tokens off;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    client_max_body_size 20m;      # 批量导入 / 向量构建请求体
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1k;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection        "";
+
+    # ---- API（含 SSE）----
+    location /api/ {
+        proxy_pass http://opsmind_app;
+        proxy_buffering off;           # SSE：不缓冲
+        proxy_cache off;
+        proxy_read_timeout 300s;       # 慢模型 + 看门狗上限
+        proxy_send_timeout 300s;
+        chunked_transfer_encoding on;
+    }
+
+    # ---- 静态资源：应用自身设置了 Cache-Control，这里只透传 ----
+    location / {
+        proxy_pass http://opsmind_app;
+        proxy_read_timeout 60s;
+    }
+}

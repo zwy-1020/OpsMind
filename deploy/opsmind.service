@@ -1,0 +1,47 @@
+[Unit]
+Description=OpsMind 运维知识库智能问答（BFF + 前端）
+Documentation=file:///opt/opsmind/docs/部署手册.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opsmind
+Group=opsmind
+WorkingDirectory=/opt/opsmind
+# 通过 EnvironmentFile 读取 .env；Environment= 仅作兜底默认值
+EnvironmentFile=-/opt/opsmind/.env
+Environment=NODE_ENV=production
+Environment=PORT=8080
+ExecStart=/usr/bin/node server/index.js
+Restart=always
+RestartSec=5
+# 优雅退出：给 SSE 长连接和正在写入的事务足够时间收尾
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# ---- 加固（最小权限）----
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+# 只允许写日志等运行期文件；静态资源与代码只读
+ReadWritePaths=/opt/opsmind
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+AmbientCapabilities=
+CapabilityBoundingSet=
+
+# 日志进 journald：journalctl -u opsmind -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=opsmind
+
+[Install]
+WantedBy=multi-user.target

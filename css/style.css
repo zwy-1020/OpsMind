@@ -49,6 +49,22 @@ body {
 .login-sub { color: var(--text-2); margin-bottom: 26px; }
 .login-note { color: var(--text-2); font-size: 12px; margin-top: 18px; line-height: 1.7; text-align: left; }
 .login-error { color: var(--danger); margin-top: 12px; font-size: 13px; }
+/* 钉钉内嵌二维码容器：固定 300×300，内容居中；加载失败时显示提示文字 */
+.dd-qr {
+  width: 300px;
+  height: 300px;
+  margin: 0 auto 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fff;
+  overflow: hidden;
+}
+.dd-qr iframe { border: 0; }
+#password-form { text-align: left; }
+#password-form .form-row { margin-bottom: 8px; }
 
 /* ---------- 布局 ---------- */
 .app { display: flex; min-height: 100vh; }

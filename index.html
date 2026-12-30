@@ -4,16 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpsMind · 运维知识库智能问答系统</title>
-  <link rel="stylesheet" href="css/style.css?v=20261230a" />
-  <script src="js/vendor/xlsx.full.min.js?v=20261230a"></script>
-  <script src="js/vendor/workbuddy-cloud-sdk.global.js?v=20261230a"></script>
-  <script src="js/config.js?v=20261230a"></script>
-  <script src="js/cloud.js?v=20261230a"></script>
-  <script src="js/similarity.js?v=20261230a"></script>
-  <script src="js/embedding.js?v=20261230a"></script>
-  <script src="js/api.js?v=20261230a"></script>
-  <script src="js/llm.js?v=20261230a"></script>
-  <script src="js/app.js?v=20261230a" defer></script>
+  <link rel="stylesheet" href="css/style.css?v=20261230b" />
+  <script src="js/vendor/xlsx.full.min.js?v=20261230b"></script>
+  <script src="js/config.js?v=20261230b"></script>
+  <script src="js/api-client.js?v=20261230b"></script>
+  <script src="js/similarity.js?v=20261230b"></script>
+  <script src="js/embedding.js?v=20261230b"></script>
+  <script src="js/api.js?v=20261230b"></script>
+  <script src="js/llm.js?v=20261230b"></script>
+  <script src="js/app.js?v=20261230b" defer></script>
 </head>
 <body>
   <!-- 登录视图（默认可见：即使脚本加载失败也不会白屏） -->
@@ -29,9 +28,17 @@
       </div>
       <h1>OpsMind</h1>
       <p class="login-sub">运维知识库智能问答系统 · 沉淀每一次排障经验，让知识可检索、可复用</p>
-      <button id="btn-workbuddy-login" class="btn btn-primary btn-block" type="button">使用 WorkBuddy 登录</button>
+      <div id="dd-qr" class="dd-qr"></div>
       <p id="login-error" class="login-error hidden"></p>
-      <p class="login-note">登录后按角色进入：使用人员可问答/查库/上报；管理运维人员可审核、编辑与维护知识库。</p>
+      <button id="btn-password-toggle" class="btn btn-ghost btn-block" type="button">使用管理员账号登录</button>
+      <div id="password-form" class="hidden" style="margin-top:10px;">
+        <div class="form-row">
+          <div><label>账号</label><input type="text" id="pw-username" placeholder="admin" autocomplete="username" /></div>
+          <div><label>密码</label><input type="password" id="pw-password" placeholder="••••••" autocomplete="current-password" /></div>
+        </div>
+        <button id="btn-password-login" class="btn btn-primary btn-block" type="button" style="margin-top:8px;">登录</button>
+      </div>
+      <p class="login-note">请使用钉钉扫码登录（限本企业员工）。登录后按角色进入：使用人员可问答/查库/上报；管理运维人员可审核、编辑与维护知识库。</p>
     </div>
   </div>
 

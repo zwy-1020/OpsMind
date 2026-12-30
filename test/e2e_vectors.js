@@ -43,14 +43,16 @@
     d.querySelector('#vec-preset').value = 'zhipu';
     d.querySelector('#vec-preset').dispatchEvent(new w.Event('change'));
     d.querySelector('#vec-key').value = 'sk-test-123';
+    d.querySelector('#vec-test').click();
+    await until(() => /[✓✗]/.test(d.querySelector('#vec-test-result').textContent), 4000, 'test conn');
+    check('B3 连通性测试通过', /✓.*维度 1024/.test(d.querySelector('#vec-test-result').textContent), d.querySelector('#vec-test-result').textContent);
     d.querySelector('#vec-save').click();
     await until(() => w.EMBEDDING.isConfigured(), 3000, 'saved');
     await sleep(500);
     check('B1 配置已保存', w.EMBEDDING.getConfig().model === 'embedding-3');
+    const keyLabel = (d.querySelector('label[for], label') && Array.from(d.querySelectorAll('label')).find((l) => /API Key/.test(l.textContent))) || { textContent: '' };
+    check('B1b 保存后 Key 不回显（仅掩码）', d.querySelector('#vec-key').value === '' && /\*\*\*\*/.test(keyLabel.textContent), 'label=' + keyLabel.textContent.trim());
     check('B2 统计显示已发布 8 条', /已发布\s*8/.test(d.querySelector('#vec-stats').textContent), d.querySelector('#vec-stats').textContent.trim());
-    d.querySelector('#vec-test').click();
-    await until(() => /[✓✗]/.test(d.querySelector('#vec-test-result').textContent), 4000, 'test conn');
-    check('B3 连通性测试通过', /✓.*维度 1024/.test(d.querySelector('#vec-test-result').textContent), d.querySelector('#vec-test-result').textContent);
     const fetchBefore = (w.fetchCalls || []).length;
     d.querySelector('#vec-build').click();
     await until(() => /^完成/.test(d.querySelector('#vec-progress').textContent), 15000, 'build done');
@@ -59,8 +61,9 @@
     const embedded = w.__MOCK_TABLE.knowledge_items.filter((r) => r.embedding).length;
     check('B4 补建完成 8 条', /生成 8 条/.test(progB) && embedded === 8, progB.trim() + ' embedded=' + embedded);
     check('B5 向量写入 embedding_model', w.__MOCK_TABLE.knowledge_items.every((r) => r.embedding_model === 'embedding-3'));
-    const vecLen = w.__MOCK_TABLE.knowledge_items[0].embedding.slice(1, -1).split(',').length;
-    check('B6 向量字面量维度 1024', vecLen === 1024, 'dim=' + vecLen);
+    const emb0 = w.__MOCK_TABLE.knowledge_items[0].embedding;
+    const vecLen = Array.isArray(emb0) ? emb0.length : emb0.slice(1, -1).split(',').length;
+    check('B6 向量维度 1024（REST 以 JSON 数组传输）', vecLen === 1024, 'dim=' + vecLen + ' type=' + (Array.isArray(emb0) ? 'array' : 'literal'));
     const fetchBuild = (w.fetchCalls || []).slice(fetchBefore);
     check('B7 补建按批调用（每批 ≤16）', fetchBuild.length >= 1 && fetchBuild.every((c) => c.n <= 16), 'calls=' + fetchBuild.length + ' sizes=' + fetchBuild.map((c) => c.n).join('/'));
     check('B8 覆盖率更新为 100%', /已建向量\s*8/.test(d.querySelector('#vec-stats').textContent) && /100%/.test(d.querySelector('#vec-stats').textContent), d.querySelector('#vec-stats').textContent.trim());
@@ -92,8 +95,9 @@
     check('C5 报错码精确通道优先（不走向量）', w.lastRpc === rpcBefore && /28P01/.test(d.querySelector('#ask-result .match-card').textContent));
 
     // ===== D：向量接口故障 → 回退 =====
+    // 新架构下前端经 BFF 调 /api/vectors/embed-query，由服务端转发上游；此处模拟 BFF 返回上游错误
     const goodFetch = w.fetch;
-    w.fetch = (u, o) => /\/embeddings/.test(String(u)) ? Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"error":{"message":"invalid api key"}}') }) : goodFetch(u, o);
+    w.fetch = (u, o) => /\/api\/vectors\/embed/.test(String(u)) ? Promise.resolve({ ok: false, status: 502, text: () => Promise.resolve('{"ok":false,"code":"EMBED_UPSTREAM","message":"invalid api key"}') }) : goodFetch(u, o);
     q2.value = '反向代理报 502 网关错误';
     d.querySelector('#btn-ask').click();
     await until(() => d.querySelector('#ask-result .match-card') || d.querySelector('#ask-result .nomatch'), 8000, 'fallback');
@@ -130,8 +134,8 @@
     w.__MOCK_TABLE.knowledge_items.push(newRow2);
     const n2 = await w.ensureEmbedding(newRow2);
     check('F2 清除配置后 ensureEmbedding 为空操作', n2 === 0 && !newRow2.embedding);
-    // 普通用户：无向量索引导航
-    w.__MOCK_TABLE.profiles[0].role = 'user';
+    // 普通用户：无向量索引导航（mock 下无 profiles 表，仅做占位）
+    if (w.__MOCK_TABLE.profiles) w.__MOCK_TABLE.profiles[0].role = 'user';
     return results.join('\n');
   } catch (e) {
     results.push('ERROR ' + (e && e.stack || e));

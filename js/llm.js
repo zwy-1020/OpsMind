@@ -1,5 +1,5 @@
 // 大模型能力封装：模型列表 / JSON 单轮调用 / 自动归类 / 相似度打分
-// 全部走 cloud.llm.chat.completions.create（仅支持流式），Token 用量按接口维度落库
+// 全部走 BFF 的 POST /api/llm/chat（SSE 流式代理，Key 在服务端），Token 用量按接口维度落库
 const LLM = (function () {
   let modelCache = null;
 
@@ -13,8 +13,8 @@ const LLM = (function () {
   }
 
   async function listModels() {
-    const models = await withTimeout(cloud.llm.models.list(), 10000, '获取模型列表');
-    return (models || []).filter((m) => m.disabled !== true);
+    const models = await withTimeout(window.API.get('/api/llm/models'), 10000, '获取模型列表');
+    return (models || []).filter((m) => m.disabled !== true && m.enabled !== false);
   }
 
   async function getModel() {
@@ -40,8 +40,16 @@ const LLM = (function () {
   // 收集一次流式调用的完整输出。
   // 双看门狗：首个返回结果 20 秒；之后流空闲 30 秒（中途挂死快速识别）。
   // 关键优化：空闲挂死时若正文已收到内容，直接当作完成返回（抢救），不再丢弃报错。
-  async function collectStream(body, firstChunkMs, idleMs) {
-    const stream = cloud.llm.chat.completions.create(body);
+  async function collectStream(body, firstChunkMs, idleMs, endpoint) {
+    // BFF 期望 { endpoint, messages, model, temperature, max_tokens, timeoutMs }
+    const stream = await window.API.stream('/api/llm/chat', {
+      endpoint: endpoint || '/ask',
+      messages: body.messages,
+      model: body.model,
+      temperature: body.temperature,
+      max_tokens: body.max_tokens,
+      timeoutMs: Math.max(90000, (firstChunkMs || 20000) + (idleMs || 30000))
+    });
     const it = stream[Symbol.asyncIterator]();
     let text = '';
     let usage = null;
@@ -110,7 +118,7 @@ const LLM = (function () {
       const remain = deadline - Date.now();
       if (remain <= 5000) break;
       try {
-        result = await withTimeout(collectStream(body, 20000), remain, '模型服务');
+        result = await withTimeout(collectStream(body, 20000, 30000, usageEndpoint), remain, '模型服务');
         return parseLoose(result.text);
       } catch (e) {
         lastErr = e;
